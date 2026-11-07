@@ -1,0 +1,14 @@
+# Simulation dependencies for the course fork: montrealrobotics/LIBERO.
+# Install with: python -m pip install -c constraints-jetson.txt -r requirements-jetson-libero.txt
+# Keep MuJoCo 2.x for robosuite 1.4's model and simulation APIs.
+robosuite==1.4.0
+mujoco==2.3.7
+bddl==1.0.1
+gym==0.25.2
+numba==0.61.2
+scipy==1.15.3
+matplotlib==3.7.5
+easydict==1.13
+future==1.0.0
+# robosuite imports this logger dependency but does not declare it in 1.4.0.
+termcolor==3.1.0

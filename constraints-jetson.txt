@@ -1,0 +1,7 @@
+# Versions detected in this Jetson's roble environment. Jetson use only.
+# Constraints restrict resolution; they do not request installation.
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
+numpy==1.26.1
+sympy==1.14.0
