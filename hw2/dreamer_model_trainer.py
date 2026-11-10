@@ -1,4 +1,6 @@
 import sys
+from pathlib import Path
+import pyarrow as pa
 
 import dill
 from omegaconf import DictConfig, OmegaConf
@@ -16,6 +18,7 @@ from libero.libero.envs import OffScreenRenderEnv, DenseRewardEnv
 import random
 from sim_eval import eval_libero
 from collections import deque
+from torch.nn.utils.rnn import pad_sequence
 
 
 # Factory function to instantiate the correct model
@@ -99,10 +102,21 @@ class ModelTrainingWrapper:
             pass
 
 
+def text_goal_from_source_file(source_file):
+    if not source_file:
+        return None
+    task_name = Path(source_file).stem.removesuffix('_demo')
+    for tasks in benchmark.task_maps.values():
+        if task_name in tasks:
+            return tasks[task_name].language
+    return None
+
+
 class LIBERODataset(torch.utils.data.Dataset):
-    def __init__(self, data_dir, transform=None):
+    def __init__(self, data_dir, transform=None, *, include_images=True):
         self.data_dir = data_dir
         self.transform = transform
+        self.include_images = include_images
 
         # crawl the data_dir and build the index map for h5py files
         self.index_map = []
@@ -125,7 +139,9 @@ class LIBERODataset(torch.utils.data.Dataset):
         with h5py.File(file_path, 'r') as f:
             # for demo in f['data'].keys():
             demo = f['data'][demo_key]
-            image = torch.from_numpy(f['data'][demo_key]['obs']['agentview_rgb'][()])
+            image = None
+            if self.include_images:
+                image = torch.from_numpy(demo['obs']['agentview_rgb'][()])
             action = torch.from_numpy(f['data'][demo_key]['actions'][()])
             dones = torch.from_numpy(f['data'][demo_key]['dones'][()])
             rewards = torch.from_numpy(f['data'][demo_key]['rewards'][()])
@@ -135,7 +151,7 @@ class LIBERODataset(torch.utils.data.Dataset):
                                         (f['data'][demo_key]['obs']["gripper_states"][:,:1])), axis=-1))
             # Note: Images are returned in channel-last format (T, H, W, C)
             # Conversion to channel-first (T, C, H, W) happens in the training loop
-        return image, action, rewards, dones, poses  # Return the image and label if needed
+        return image, action, rewards, dones, poses, text_goal_from_source_file(file_path)
 
 
 class CircularBufferDataset(torch.utils.data.Dataset):
@@ -210,25 +226,56 @@ from datasets import load_dataset
 import datasets
 class LIBERODatasetLeRobot(torch.utils.data.Dataset):
 
-
     """A dataset class for loading LIBERO data from the LeRobot repository."""
 
-    def __init__(self, repo_id, transform=None, cfg=None):
-        # super().__init__(repo_id, transform)
+    def __init__(self, repo_id, transform=None, cfg=None, *, include_images=True):
         self.repo_id = repo_id
         self.transform = transform
-        self._dataset = datasets.load_dataset(repo_id, split='train[:{}]'.format(cfg.dataset.buffer_size), keep_in_memory=True)
+        data_source = repo_id
+        if repo_id == 'gberseth/libero_spatial_sequence':
+            module_file = globals().get('__file__')
+            search_dir = Path(module_file).resolve().parent if module_file else Path.cwd()
+            for directory in (search_dir, *search_dir.parents):
+                local_data = directory / 'data' / 'hw2' / 'libero_spatial_sequence'
+                if (local_data / 'train.parquet').is_file():
+                    data_source = str(local_data)
+                    break
+        self._dataset = datasets.load_dataset(
+            data_source, split=f'train[:{cfg.dataset.buffer_size}]', keep_in_memory=False,
+        )
+        self.dataset_fingerprint = self._dataset._fingerprint
+        self._image_cache = None
+        if include_images:
+            # Use Arrow rows in dataset order so the RGB and metadata stay aligned.
+            image_rows = self._dataset.select_columns('img').with_format('arrow')[:]['img']
+            self._image_cache = [self._read_rgb_episode(episode) for episode in image_rows]
+        # Row formatting would turn the entire RGB column value into nested lists.
+        if 'img' in self._dataset.column_names:
+            self._dataset = self._dataset.remove_columns('img')
+        self.splits = self._dataset.train_test_split
 
+    @staticmethod
+    def _read_rgb_episode(episode):
+        """Read raw channel-last frames, preserving float pixels in older datasets."""
+        frames = episode.values
+        if isinstance(frames, pa.ExtensionArray):
+            pixels = frames.to_numpy(zero_copy_only=False)
+            dtype = np.uint8 if pixels.dtype == np.uint8 else np.float32
+        else:
+            pixel_type = frames.type
+            while (pa.types.is_list(pixel_type) or pa.types.is_large_list(pixel_type)
+                   or pa.types.is_fixed_size_list(pixel_type)):
+                pixel_type = pixel_type.value_type
+            dtype = np.uint8 if pa.types.is_uint8(pixel_type) else np.float32
+            pixels = episode.as_py()
+        return torch.from_numpy(np.array(pixels, dtype=dtype, order='C', copy=True))
 
     def __len__(self):
         return len(self._dataset)
 
     def __getitem__(self, idx):
-        # Load trajectory data from LeRobot dataset
         sample = self._dataset[idx]
-        
-        # Extract trajectory components
-        images = torch.from_numpy(np.array(sample['img'])).float()
+        images = self._image_cache[idx] if self._image_cache is not None else None
         actions = torch.from_numpy(np.array(sample['action'])).float()
         rewards = torch.from_numpy(np.array(sample['rewards'])).float() if 'rewards' in sample else torch.zeros(len(actions))
         dones = torch.from_numpy(np.array(sample['terminated'])).float() if 'terminated' in sample else torch.zeros(len(actions))
@@ -237,7 +284,48 @@ class LIBERODatasetLeRobot(torch.utils.data.Dataset):
         # Note: Images are returned in channel-last format (T, H, W, C)
         # Conversion to channel-first (T, C, H, W) happens in the training loop
         
-        return images, actions, rewards, dones, poses
+        for key in ('text_goal', 'goal_text_full', 'goal'):
+            goal = sample.get(key)
+            if isinstance(goal, str) and goal.strip():
+                text_goal = goal.strip()
+                if key != 'text_goal':
+                    text_goal = text_goal_from_source_file(text_goal) or text_goal
+                break
+        else:
+            text_goal = text_goal_from_source_file(sample.get('source_file'))
+        return images, actions, rewards, dones, poses, text_goal
+
+def collate_fn(batch):
+    """Pad trajectories and append one text goal per episode when provided."""
+    images, actions, rewards, dones, poses = zip(*(sample[:5] for sample in batch))
+
+    # lengths is tensor([len(episode1), len(episode2), len(episode3), etc.])
+    lengths = torch.tensor([len(a) for a in actions], dtype=torch.long)
+
+    
+    images_padded = None
+    if any(image is not None for image in images):
+        # Preserve fractional pixels when older float demos mix with byte rollouts.
+        image_dtype = images[0].dtype
+        for image in images[1:]:
+            image_dtype = torch.promote_types(image_dtype, image.dtype)
+        images_padded = pad_sequence([image.to(dtype=image_dtype) for image in images], batch_first=True)
+    actions_padded = pad_sequence(actions, batch_first=True, padding_value=0.0) # (B, T_max, action_dim)
+    rewards_padded = pad_sequence(rewards, batch_first=True, padding_value=0.0)  # (B, T_max)
+    dones_padded = pad_sequence(dones, batch_first=True, padding_value=1.0)  # (B, T_max) - pad with 1.0 (done)
+    poses_padded = pad_sequence(poses, batch_first=True, padding_value=0.0)  # (B, T_max, 7)
+
+    max_len = actions_padded.shape[1]
+    # torch.arange(max_len)[None, :] will be shape (1, max_len) and lengths[:, None] is shape (B, 1)
+    # Both are broadcast to shape (B, max_len) and for each episode (batch element) the values smaller than that speciic
+    # episode length are set to true and everything bigger set to false
+    mask = torch.arange(max_len)[None, :] < lengths[:, None]  
+
+    padded_batch = images_padded, actions_padded, rewards_padded, dones_padded, poses_padded, mask
+    if any(len(sample) > 5 for sample in batch):
+        text_goals = [sample[5] if len(sample) > 5 else None for sample in batch]
+        return (*padded_batch, text_goals)
+    return padded_batch
 
 
 @hydra.main(config_path="./conf", config_name="64pix-pose")
