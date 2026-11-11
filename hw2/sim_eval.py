@@ -3,7 +3,34 @@ import dill
 import h5py
 import numpy as np
 import torch
+import random
+from contextlib import closing, contextmanager
+from pathlib import Path
+from time import perf_counter
+from robosuite.utils.transform_utils import quat2axisangle
 
+
+@contextmanager
+def preserve_rng():
+    python_state, numpy_state = random.getstate(), np.random.get_state()
+    try:
+        with torch.random.fork_rng(devices=None if torch.cuda.is_available() else []):
+            yield
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+
+
+def pose_from_observation(info):
+    return np.concatenate((
+        info["robot0_eef_pos"],
+        quat2axisangle(info["robot0_eef_quat"].copy()),
+        [info["robot0_gripper_qpos"][0]],
+    )).astype(np.float32)
+
+
+@preserve_rng()
+@torch.no_grad()
 def get_text_tokens(cfg, tokenizer, text_model, goal, model=None):
     """
     Get the text tokens/embeddings for the goal.
@@ -164,10 +191,15 @@ class DictWrapper(gym.ObservationWrapper):
         Reset the environment and return the observation from the specified key.
         """
         obs = self.env.reset()
+        if kwargs.get('options') and 'init_state' in kwargs['options']:
+            obs = self.env.set_init_state(kwargs['options']['init_state'])
         return obs[self._obs_key][::-1, :, :], obs
 
-def eval_libero(model, device, cfg, iter_=0, log_dir="./", 
-                tokenizer=None, text_model=None, wandb=None):
+@preserve_rng()
+def eval_libero(model, device, cfg, iter_=0, log_dir="./",
+                tokenizer=None, text_model=None, wandb=None, checkpoint_ids=None, *,
+                collect_observations=True, collect_infos=True, save_videos=True,
+                init_state_indices=None):
         # cfg, model, device, log_dir, env, env_unwrapped, buffer,
         #               wandb, iter_, tokenizer=None, text_model=None):
     
@@ -175,7 +207,10 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
     from libero.libero.envs import OffScreenRenderEnv, DenseRewardEnv
     import os
     from libero.libero.utils import get_libero_path
-    from gymnasium.wrappers import FrameStackObservation
+    try:
+        from gymnasium.wrappers import FrameStackObservation
+    except ImportError:
+        from gymnasium.wrappers import FrameStack as FrameStackObservation
     from einops import rearrange
     import cv2
 
@@ -197,7 +232,10 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
     trajectory_data = []
     # retrieve a specific task
     tasks = cfg.sim.eval_tasks
-    for task_id in tasks:
+    warmup_steps = 0
+    if warmup_steps < 0:
+        raise ValueError('sim.warmup_steps must be nonnegative')
+    for task_run, task_id in enumerate(tasks):
         task = task_suite.get_task(task_id)
         task_name = task.name
         instruction = task.language
@@ -212,7 +250,6 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
             "camera_widths": 256
         }
         env = DenseRewardEnv(**env_args) # env = OffScreenRenderEnv(**env_args)
-        env.seed(0)
         
         # Load initial states from dataset if available, otherwise use default
         task_description = instruction.replace(" ", "_")
@@ -231,8 +268,16 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
             num_init_states = len(init_states)
             print(f"Using default initial states for task: {task_description}")
         
-        # for init_state_id in range(len(init_states)):
-        for init_state_id in range(min(1, num_init_states)):  ## Just do a couple different initializations for eval
+        state_indices = (range(min(cfg.sim.eval_episodes, num_init_states))
+                         if init_state_indices is None else init_state_indices)
+        for init_state_id in state_indices:
+            if not 0 <= init_state_id < num_init_states:
+                raise ValueError(f'Initial state {init_state_id} is unavailable for task {task_id}')
+            episode_seed = cfg.sim.seed + 10000 * task_id + init_state_id
+            random.seed(episode_seed)
+            np.random.seed(episode_seed)
+            torch.manual_seed(episode_seed)
+            env.seed(episode_seed)
             # Load init_state and goal_img from dataset or use default
             if init_states_dataset is not None:
                 # Hugging Face dataset format
@@ -248,10 +293,12 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
                 init_state = init_states[init_state_id]
                 goal_img = None
             
-            env.reset()
-            env.set_init_state(init_state)
             env_ = FrameStackObservation(DictWrapper(env, obs_key="agentview_image"), cfg.policy.obs_stacking) ## Stacking the observations
-            obs, info = env_.reset()
+            obs, info = env_.reset(options={'init_state': init_state})
+            for _ in range(warmup_steps):
+                obs, _, _, _, info = env_.step([0, 0, 0, 0, 0, 0, -1])
+            obs = np.asarray(obs)
+            model.reset()
 
             mask = get_blocked_mask(cfg, targets=None, T=0) ## Get the blocked mask
             
@@ -264,97 +311,158 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
             else:
                 image_goal = obs.reshape((256, 256, 3*cfg.policy.obs_stacking))[:,:,:3]
                 print("Using first observation as goal image")
-            frames = []
+            frames = [obs[-1].copy()] if save_videos else None
             rewards = []
-            infos = []
-            obs_list = []
+            infos = [] if collect_observations and collect_infos else None
+            obs_list = [] if collect_observations else None
             poses_list = []
             actions_list = []
+            planning_times_ms = []
+            planning_metrics = []
+            success = False
             last_action = np.zeros(cfg.action_dim)  # Track last action taken
-            done, truncated, timeLimit, t, wait_steps = False, False, cfg.sim.episode_length, 0, 0
+            done, truncated, timeLimit, t = False, False, cfg.sim.episode_length, 0
 
-            while not (done or truncated or (t > (timeLimit + wait_steps))):
-                ## Reshape the image to the correct size and stack the hostory on the last channel dimension
-                # image = obs[0]
-                if t < wait_steps: ## let object stabalize before acting.
-                    obs, reward, done, truncated, info = env_.step([0,0,0,0,0,0,0])
-                    t += 1
-                    continue
+            while not (done or truncated or success or t >= timeLimit):
                 # obs = obs.reshape((128, 128, 3*cfg.policy.obs_stacking)) ## Assuming the observation is an image of size 128x128 with 3 color channels  
-                obs = rearrange(obs, 't h w c -> h w (t c)', c=3, t=cfg.policy.obs_stacking) ## Rearranging the image to have the stacked history in the last channel dimension
+                obs = rearrange(np.asarray(obs), 't h w c -> h w (t c)', c=3, t=cfg.policy.obs_stacking) ## Rearranging the image to have the stacked history in the last channel dimension
                 # image = obs[:,:,:3] ## Remove the last dimension of the image color
                 obs_state = model.preprocess_state(obs)
                 goal_state = model.preprocess_goal_image(image_goal)
-                pose_ = model.encode_pose(torch.tensor([[np.concatenate( 
-                                        (info["robot0_eef_pos"], 
-                                        info["robot0_eef_quat"][:3],
-                                        [(info["robot0_gripper_qpos"][0])]), axis=-1)]], 
-                                    dtype=torch.float32)).to(device)
+                pose_ = model.encode_pose(torch.as_tensor(
+                    pose_from_observation(info), dtype=torch.float32, device=device,
+                ).unsqueeze(0))
  
                 # Prepare last_action tensor if available  
                 last_action_tensor = None
                 if last_action is not None:
                     last_action_tensor = model.encode_action(torch.tensor([[last_action[:cfg.action_dim]]], dtype=torch.float32)).to(device)
                 
-                out = model.forward(
-                    observations=torch.tensor(np.array([[obs_state]])).to(device),
-                    text_goal=torch.tensor(txt_goal).to(device),
-                    goal_image=torch.tensor(np.array([goal_state])).to(device), 
-                    mask_=True,
-                    pose=pose_,
-                    prev_actions=last_action_tensor,
-                )
+                if torch.device(device).type == 'cuda':
+                    torch.cuda.synchronize(device)
+                planning_start = perf_counter()
+                with torch.no_grad():
+                    out = model.forward(
+                        observations=torch.tensor(np.array([[obs_state]])).to(device),
+                        text_goal=torch.tensor(txt_goal).to(device),
+                        goal_image=torch.tensor(np.array([goal_state])).to(device),
+                        mask_=True,
+                        pose=pose_,
+                        prev_actions=last_action_tensor,
+                    )
+                if torch.device(device).type == 'cuda':
+                    torch.cuda.synchronize(device)
+                planning_times_ms.append((perf_counter() - planning_start) * 1000)
+                if out.get('planning_metrics'):
+                    planning_metrics.append({'step': t, **out['planning_metrics'][0]})
 
                 action = model.decode_action(out['actions'][0]).cpu().detach().numpy()
                 last_action = action.copy()  # Store for next iteration 
                 ## If the actions are stacked into a longer vector execute the sequence of actions
                 for step_ in range(cfg.policy.action_stacking):
                     act_ = action[cfg.action_dim*step_:(cfg.action_dim*(step_+1))]
-                    ## Resize image for data
-                    image = obs  # Resize to 128x128
-                    frames.append(image)
-                    pose_data = np.concatenate((info["robot0_eef_pos"], info["robot0_eef_quat"][:3], [(info["robot0_gripper_qpos"][0])]), axis=-1)
-                    obs_list.append(cv2.resize(obs, (64, 64))) ## Resize obs for data
+                    pose_data = pose_from_observation(info)
+                    if obs_list is not None:
+                        obs_list.append(cv2.resize(obs, (64, 64)))
 
                     obs, reward, done, truncated, info = env_.step(act_)
-                    # Store the original image for video before stacking/processing
+                    success = success or bool(env.check_success())
+                    # Include each action's outcome, including the terminal frame.
+                    if frames is not None:
+                        frames.append(np.asarray(obs)[-1].copy())
                     poses_list.append(pose_data)
                     actions_list.append(act_)
                     # reward = -(np.linalg.norm(info["eof_to_obj1_diff"]) + np.linalg.norm(info["eof_to_obj1_diff"])) ## Use a shaped reward as distance between gripper and objects
                     rewards.append(reward)
-                    infos.append(info)
+                    if infos is not None:
+                        infos.append(info)
                     t=t+1   
                     # print(f"Step {t}, reward: {reward:.4f}, done: {done}, truncated: {truncated}")
-                    if done or truncated:
-                        print("Episode finished with success after {} timesteps".format(step_))
+                    if done or truncated or success or t >= timeLimit:
+                        print(f"Episode finished after {t} timesteps; success={success}")
                         break
                 if done:
-                    print("Episode finished with success after {} timesteps".format(step_))
                     break
             
+            path_ = None
+            if frames:
+                import imageio
+                path_ = os.path.join(log_dir, f"libero-{iter_}-task-id-{task_id}-run-{task_run}-init-id-{init_state_id}.mp4")
+                imageio.mimsave(path_, frames, fps=20)
             trajectory_data.append({
                 'task_id': task_id,
+                'task_run': task_run,
+                'task_name': task_name,
+                'instruction': instruction,
                 'init_state_id': init_state_id,
+                'seed': episode_seed,
+                'video_url': path_,
                 'rewards': rewards,
                 'infos': infos,
                 'observations': obs_list,
                 'poses': poses_list,
                 'actions': actions_list,
+                'success': success,
+                'planning_times_ms': planning_times_ms,
+                'planning_metrics': planning_metrics,
             })
-            import os
-            path_ = os.path.join(log_dir, f"libero-{iter_}-task-id-{task_id}-init-id-{init_state_id}.mp4")
-            import imageio
-            imageio.mimsave(path_, frames, fps=20)
+        env.close()
+    if not trajectory_data:
+        raise ValueError('Evaluation requires at least one episode and initial state')
     episode_stats = info.get('episode_stats', {})
     episode_stats['rewards'] = np.mean([np.mean(traj['rewards']) for traj in trajectory_data])
     episode_stats['video_url'] = path_
     episode_stats['traj'] = trajectory_data
+    episode_stats['success_rate'] = float(np.mean([traj['success'] for traj in trajectory_data]))
+    episode_stats['planning_time_ms'] = float(np.mean([
+        duration for traj in trajectory_data for duration in traj['planning_times_ms']
+    ]))
+    plan_records = [record for traj in trajectory_data for record in traj['planning_metrics']]
+    episode_stats['planning_metrics'] = {
+        name: float(np.mean([record[name] for record in plan_records]))
+        for name in plan_records[0] if name != 'step'
+    } if plan_records else {}
+    import json
+    with open(os.path.join(log_dir, f'evaluation_results_{iter_}.json'), 'w') as handle:
+        json.dump({
+            'experiment': cfg.experiment.name, 'training_seed': cfg.r_seed,
+            'evaluation_seed': cfg.sim.seed, 'checkpoint_ids': checkpoint_ids or {},
+            'warmup_steps': warmup_steps,
+            'success_rate': episode_stats['success_rate'],
+            'planning_time_ms': episode_stats['planning_time_ms'],
+            'episodes': [{
+                'task_id': int(traj['task_id']), 'init_state_id': traj['init_state_id'],
+                'task_run': traj['task_run'], 'task_name': traj['task_name'],
+                'instruction': traj['instruction'],
+                'success': traj['success'], 'return': float(np.sum(traj['rewards'])),
+                'length': len(traj['actions']), 'planning_times_ms': traj['planning_times_ms'],
+                'seed': traj['seed'], 'video_url': traj['video_url'],
+                'planning_metrics': traj['planning_metrics'],
+            } for traj in trajectory_data],
+        }, handle, indent=2)
     print(f"avg reward {np.mean([np.mean(traj['rewards']) for traj in trajectory_data]):.8f}")
-    if not cfg.testing:
-        wandb.log({"avg reward_"+str(task_id): np.mean([np.mean(traj['rewards']) for traj in trajectory_data])})
-    if not cfg.testing:
-        wandb.log({"example": wandb.Video(path_)})
-    env.close()
+    if wandb is not None and not cfg.testing:
+        metrics = {
+            'eval/mean_reward': episode_stats['rewards'],
+            'eval/success_rate': episode_stats['success_rate'],
+            'eval/planning_time_ms': episode_stats['planning_time_ms'],
+            **{f'eval/{name}': value for name, value in episode_stats['planning_metrics'].items()},
+        }
+        for traj in trajectory_data:
+            key = (f'eval/task_{traj["task_id"]}/run_{traj["task_run"]}'
+                   f'/init_{traj["init_state_id"]}')
+            metrics.update({
+                f'{key}/success': traj['success'],
+                f'{key}/return': float(np.sum(traj['rewards'])),
+                f'{key}/length': len(traj['actions']),
+            })
+            if traj['video_url'] is not None:
+                caption = (f'Task {traj["task_id"]}, initial state {traj["init_state_id"]}: '
+                           f'{traj["instruction"]}; success={traj["success"]}; '
+                           f'{len(traj["actions"])} steps')
+                metrics[f'{key}/video'] = wandb.Video(
+                    traj['video_url'], format='mp4', caption=caption)
+        wandb.log(metrics)
     
     # Close HDF5 file if it was opened
     if init_states_dataset is not None and isinstance(init_states_dataset, h5py.File):
