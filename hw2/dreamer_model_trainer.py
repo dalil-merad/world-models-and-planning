@@ -55,8 +55,14 @@ class ModelTrainingWrapper:
         self.model = model
         self.model_type = model_type.lower()
         self.device = device
+        self.model.to(device)
         
-    def forward_pass(self, images, poses, actions):
+    def preprocess_dataset_images(self, images):
+        """Apply the offline demonstration image convention used for training."""
+        return self.model.preprocess_image_batch(images).flip((-1,))
+
+
+    def forward_pass(self, images, poses, actions, mask, text_goals=None):
         """
         Unified forward pass that works with both model types.
         
@@ -69,12 +75,12 @@ class ModelTrainingWrapper:
             output: Model output (format depends on model type)
         """
         if self.model_type == 'dreamer':
-            return self.model(images, actions)
+            return self.model.observe_trajectory(images, actions, mask, text_goals)
         elif self.model_type == 'simple':
             # SimpleWorldModel expects normalized inputs
             return self.model(poses, actions)
     
-    def compute_loss(self, output, images, rewards, dones, poses, actions ):
+    def compute_loss(self, output, images, rewards, dones, poses, actions, mask ):
         """
         Compute loss in a way that works for both model types.
         
@@ -93,13 +99,31 @@ class ModelTrainingWrapper:
         if self.model_type == 'dreamer':
             # Use DreamerV3 loss computation
             return self.model.compute_loss(
-                output, images, rewards, dones, self.device
-                
+                output, images, rewards, dones, self.device, mask=mask
             )
+        
         elif self.model_type == 'simple':
             # TODO: Part 1.2 - Implement SimpleWorldModel training loss
             ## Compute MSE loss between predicted and target poses/rewards
-            pass
+            pred_pose, pred_reward = output
+            ## Shift the poses and rewards by 1 and use as targets
+            
+            # This mask gives true if the current and next transitions are true/valid
+            # shape is (B, Padded_len - 1) 
+            valid_mask  = mask[:, :-1] & mask[:, 1:] 
+
+            target_poses = poses[:, 1:, :][valid_mask]
+            target_rewards  = rewards[mask][:,None]
+
+            pred_pose = pred_pose[:,:-1,:][valid_mask]
+            pred_reward = pred_reward[mask]
+
+            self.loss_counts = {
+                'pose_loss': int(valid_mask.sum()),
+                'reward_loss': int(mask.sum()),
+                'total_loss': int(valid_mask.sum()),
+            }
+            return self.model.compute_loss(pred_pose, target_poses, pred_reward, target_rewards)
 
 
 def text_goal_from_source_file(source_file):

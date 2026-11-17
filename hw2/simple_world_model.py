@@ -20,8 +20,20 @@ class SimpleWorldModel(GRPBase):
                  cfg=None):
         # TODO: Part 1.1 - Initialize SimpleWorldModel architecture
         ## Define the feature network and output heads (pose and reward)
-        pass
-    
+        super().__init__(cfg)
+        self.pose_dim = pose_dim
+        self.action_dim = action_dim
+        self.hidden_dim = hidden_dim
+        self.wm = nn.Sequential(
+                    nn.Linear(pose_dim + action_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Linear(hidden_dim, hidden_dim),
+                    nn.ReLU(),
+                    nn.Linear(hidden_dim, pose_dim + 1)  # Output: next_pose (pose_dim) + reward (1)
+                )
+        self.loss = nn.MSELoss()
+        self.device = cfg.device
+
     def forward(self, pose, action):
         """
         Forward pass to predict next pose and reward.
@@ -36,8 +48,13 @@ class SimpleWorldModel(GRPBase):
         """
         # TODO: Part 1.1 - Implement forward pass
         ## Concatenate pose and action, pass through feature network and output heads
-        pass
-    
+        input = torch.cat((pose, action), dim=-1)  # Shape: (B, pose_dim + action_dim) or (B, T, pose_dim + action_dim)
+        output = self.wm(input)
+        next_pose_pred = output[...,:-1]
+        reward_pred = output[...,-1:]
+
+        return next_pose_pred, reward_pred
+
     def predict_next_pose(self, pose, action):
         """
         Convenience method to predict next pose and reward, decoding pose to original space.
@@ -52,9 +69,17 @@ class SimpleWorldModel(GRPBase):
         """
         # TODO: Part 1.1 - Implement prediction method
         ## Encode action, call forward, and decode pose to original space
-        pass
-    
-    def compute_loss(self, pose, action, target_pose, target_reward=None):
+        
+        encoded_action = self.encode_action(action)
+
+        # Forward pass (with torch.no_grad??????)
+        next_pose_encoded, reward = self.forward(pose, encoded_action)
+
+        next_pose = self.decode_pose(next_pose_encoded)
+
+        return next_pose,reward
+        
+    def compute_loss(self, pred_pose, target_pose, pred_reward=None, target_reward=None):
         """
         Compute MSE loss between predicted and target pose and reward.
         
@@ -65,8 +90,17 @@ class SimpleWorldModel(GRPBase):
             target_reward: Target reward tensor (B, 1) or (B, T, 1), optional
         
         Returns:
-            loss: Total MSE loss (pose + reward if target_reward is provided)
+            Dictionary with pose_loss, optional reward_loss, and total_loss.
         """
         # TODO: Part 1.2 - Implement SimpleWorldModel loss computation
         ## Compute MSE loss for pose and reward predictions
-        pass
+        
+        pose_loss = self.loss(pred_pose, target_pose)
+        losses = {'pose_loss': pose_loss}
+        loss = pose_loss
+        if target_reward is not None:
+            reward_loss = self.loss(pred_reward, target_reward)
+            losses['reward_loss'] = reward_loss
+            loss = loss + reward_loss
+        losses['total_loss'] = loss
+        return losses

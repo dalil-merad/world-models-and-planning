@@ -18,7 +18,7 @@ class GRPBase(nn.Module):
         super(GRPBase, self).__init__()
         self._cfg = cfg
 
-    def encode_text_goal(self, goal, tokenizer=None, text_model=None):
+    def encode_text_goal(self, goal, tokenizer=None, text_model=None, reduction=None):
         import numpy as _np
         import torch as _torch
         if self._cfg.dataset.encode_with_t5:
@@ -26,8 +26,15 @@ class GRPBase(nn.Module):
                 raise ValueError("tokenizer and text_model must be provided when using T5 encoding")
             # TODO:    
             ## Provide the logic converting text goal to T5 embedding tensor
-            pass
+            tokens = tokenizer(goal, padding=True, return_tensors="pt")
+            input_ids = tokens['input_ids'].to(self._cfg.device)
+            goal_mask = tokens['attention_mask'].to(self._cfg.device)
+            with torch.no_grad():
+                goal_embeddings = text_model.encoder(input_ids, attention_mask=goal_mask).last_hidden_state.detach()
+                mask = goal_mask.unsqueeze(-1).to(goal_embeddings.dtype)
+                return (goal_embeddings * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)  # Shape: (B, t5_n_embd)
         else:
+            ##### THIS BRANCH IS NOT REFACTORED TO WORK WITH A BATCH. IT EXPECTS A SINGLE GOAL STRING DO NOT USE
             pad = " " * self._cfg.max_block_size
             goal_ = goal[:self._cfg.max_block_size] + pad[len(goal):self._cfg.max_block_size]
             try:
@@ -79,9 +86,10 @@ class GRPBase(nn.Module):
     def decode_action(self, action_tensor):
         """Decode normalized actions to original action space"""
         import torch as _torch
-        action_mean = _torch.tensor(np.repeat([self._cfg.dataset.action_mean], self._cfg.policy.action_stacking, axis=0).flatten(), 
+        repeats = 1 if action_tensor.shape[-1] == len(self._cfg.dataset.action_mean) else self._cfg.policy.action_stacking
+        action_mean = _torch.tensor(np.repeat([self._cfg.dataset.action_mean], repeats, axis=0).flatten(), 
                                    dtype=action_tensor.dtype, device=action_tensor.device)
-        action_std = _torch.tensor(np.repeat([self._cfg.dataset.action_std], self._cfg.policy.action_stacking, axis=0).flatten(), 
+        action_std = _torch.tensor(np.repeat([self._cfg.dataset.action_std], repeats, axis=0).flatten(), 
                                   dtype=action_tensor.dtype, device=action_tensor.device)
         return (action_tensor * (action_std)) + action_mean
 
@@ -89,7 +97,7 @@ class GRPBase(nn.Module):
         """Encode actions to normalized space [-1, 1]"""
         import torch as _torch
         ## If the action_float has length greater than action_dim then use stacking otherwise just use normal standardiaztion vectors
-        if action_float.shape[1] == len(self._cfg.dataset.action_mean):
+        if action_float.shape[-1] == len(self._cfg.dataset.action_mean):
             action_mean = _torch.tensor(self._cfg.dataset.action_mean, dtype=action_float.dtype, device=action_float.device)
             action_std = _torch.tensor(self._cfg.dataset.action_std, dtype=action_float.dtype, device=action_float.device)
             return (action_float - action_mean) / (action_std)  
