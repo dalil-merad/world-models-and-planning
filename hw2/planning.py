@@ -1,7 +1,9 @@
+from math import isfinite
 
-
-from dreamerV3 import GRPBase
+from dreamerV3 import GRPBase, DreamerV3
+from simple_world_model import SimpleWorldModel
 import torch
+import torch.nn as nn
 
 
 class Planner(GRPBase):
@@ -55,9 +57,29 @@ class CEMPlanner(Planner):
         """
         # TODO: Part 1.3 - Initialize CEM planner
         ## Set up world model reference and determine if using DreamerV3 or SimpleWorldModel
-        pass
+        super().__init__(cfg)
+        self.wm: DreamerV3|SimpleWorldModel = world_model
+        self.cfg = cfg
+        self.horizon = cfg.planner.horizon
+        self.num_iter = cfg.planner.num_iterations
+        self.num_samples = cfg.planner.num_samples
+        self.num_elites = cfg.planner.num_elites
+        self.action_dim = action_dim
+        self.device = cfg.device
+        self.model_type = str(cfg.world_model.type).lower()
+        self.distrib_dim = self.horizon * self.action_dim
+        self.use_prev_init = cfg.planner.initialize_prev
+        self.initial_temperature = float(getattr(cfg.planner, "initial_temperature", 1.0))
+        if not isfinite(self.initial_temperature) or self.initial_temperature <= 0:
+            raise ValueError("planner.initial_temperature must be positive and finite")
         
-    def plan(self, initial_state, return_best_sequence=True):
+        self.prev_mean = torch.zeros(size=(self.distrib_dim,), dtype=torch.float32, device=self.device)
+        self.rssm_state = None
+        if self.model_type not in {'dreamer','simple'}:
+            raise ValueError(f"Unknown model_type: {self.model_type}. Choose 'dreamer' or 'simple'.")
+    
+    @torch.no_grad()
+    def plan(self, initial_state, return_best_sequence=True, text_goal=None):
         """
         Plan action sequences using CEM to maximize predicted rewards.
         
@@ -73,9 +95,63 @@ class CEMPlanner(Planner):
         """
         # TODO: Part 1.3 - Implement CEM planning algorithm
         ## Sample action sequences, evaluate with world model, select elites, update distribution
-        pass
+        
+        # CEM fits an independent Gaussian to each action dimension.
+        mean = self.prev_mean
+        variance = torch.full_like(mean, self.initial_temperature)
+        best_actions = mean.reshape(self.horizon, self.action_dim)
+        initial_return = self._evaluate_sequences(
+            initial_state, mean.reshape(1, self.horizon, self.action_dim), text_goal,
+        )[0]
+        best_reward = initial_return.new_full((), -torch.inf)
+        clipped_count = 0
+
+        for iter in range(self.num_iter):
+
+            dist = torch.distributions.Normal(loc=mean, scale=variance.sqrt())
+
+            # Sample Horizon_length actions for each dimension of the action space
+            action_sequences = dist.sample((self.num_samples,)).unflatten(dim=-1,sizes=(self.horizon, self.action_dim))
+            
+            # We clip the actions to their [-1,1] bound in the original action space, then reencode them to standardized coordinates
+            raw_actions = self.wm.decode_action(action_sequences)
+            clipped_count += ((raw_actions < -1.0) | (raw_actions > 1.0)).sum()
+            raw_actions = torch.clamp(raw_actions, min=-1.0, max=1.0)
+            action_sequences = self.wm.encode_action(raw_actions) 
+
+            # Evaluate all those trajectories with our world model using the initial pose as start
+            rewards = self._evaluate_sequences(initial_state, action_sequences, text_goal)
+
+            topk_values, topk_indices = rewards.topk(k=self.num_elites) # return shape (k,)
+
+            # Fitting a gaussian by MLE gives closed loop formula as
+            # sample mean and covariance (biased). We will use these to sample from new distrib. 
+            topk_act_seq = action_sequences[topk_indices].flatten(start_dim=1)
+            mean = topk_act_seq.mean(dim=0)
+            variance = topk_act_seq.var(dim=0, correction=0).clamp_min(1e-4)
+            candidate_reward = topk_values[0]
+            candidate_actions = topk_act_seq[0].reshape_as(best_actions)
+            better = candidate_reward > best_reward
+            best_actions = torch.where(better, candidate_actions, best_actions)
+            best_reward = torch.where(better, candidate_reward, best_reward)
+
+        # If true we store the selected plan and shift it to use as initialization on the next planning call
+        if self.use_prev_init:
+            self.prev_mean = torch.cat((best_actions[1:,:],best_actions[-1:,:]),dim=0).flatten()
+        
+        initial_value, final_value, num_clipped = torch.stack(
+            (initial_return.double(), best_reward.double(), clipped_count.double())
+        ).cpu().tolist()
+        self.last_plan_metrics = {
+            'num_samples': self.num_samples, 'num_iterations': self.num_iter,
+            'candidates_evaluated': self.num_samples * self.num_iter + 1,
+            'initial_predicted_return': initial_value,
+            'final_predicted_return': final_value,
+            'clipping_fraction': num_clipped / (self.num_samples * self.num_iter * self.distrib_dim),
+        }
+        return best_actions,best_reward
     
-    def _evaluate_sequences(self, initial_state, action_sequences):
+    def _evaluate_sequences(self, initial_state, action_sequences, text_goal=None):
         """
         Evaluate a batch of action sequences by rolling them out in the world model.
         
@@ -88,15 +164,15 @@ class CEMPlanner(Planner):
         """
         # TODO: Part 1.3 - Route to appropriate evaluation method
         ## Determine if using DreamerV3 or SimpleWorldModel and call appropriate method
-        pass
-    
-    def _evaluate_sequences_dreamer(self, initial_state, action_sequences):
-        """
-        Evaluate sequences using DreamerV3 RSSM-based rollout.
-        """
-        # TODO: Part 3.3 - Implement CEM planning with DreamerV3
-        ## Roll out action sequences in the DreamerV3 world model and compute total rewards
-        pass
+        if self.model_type == 'dreamer':
+            return self._evaluate_sequences_dreamer(initial_state, action_sequences, text_goal)
+        elif self.model_type.lower() == 'simple':
+            return self._evaluate_sequences_simple(initial_state, action_sequences)
+        else:
+            raise ValueError(f"Unknown model_type: {self.model_type}. Choose 'dreamer' or 'simple'.")
+        
+    def _evaluate_sequences_dreamer(self, initial_state, action_sequences:torch.Tensor, text_goal=None, *, return_trace=False):
+        raise NotImplementedError('Dreamer CEM rollout is not available yet')
     
     def _evaluate_sequences_simple(self, initial_state, action_sequences):
         """
@@ -104,8 +180,28 @@ class CEMPlanner(Planner):
         """
         # TODO: Part 1.3 - Implement CEM planning with SimpleWorldModel
         ## Roll out action sequences using SimpleWorldModel and compute total rewards
-        pass
+        
+        num_samples, horizon, _ = action_sequences.shape
+        pose = initial_state['pose'].expand(num_samples, -1) # Shape (num_samples, pose_dim)
+        rewards = torch.zeros((num_samples,),dtype=action_sequences.dtype, device=self.cfg.device)
+        
+        for t in range(horizon):
+            action_t = action_sequences[:, t, :]
+            next_pose, reward = self.wm(pose, action_t)
+            pose = next_pose
+            rewards += reward.squeeze(-1)
+        
+        return rewards
     
+    def normalize_state(self, image):
+        if self.model_type == 'dreamer':
+            return self.wm.normalize_state(image)
+        return super().normalize_state(image)
+
+    @torch.no_grad()
+    def _observe_dreamer(self, observations, prev_actions, text_goal):
+        raise NotImplementedError('Dreamer CEM rollout is not available yet')
+
     def forward(self, observations=None, prev_actions=None, prev_state=None,
                 mask_=True, pose=None, last_action=None,
                 text_goal=None, goal_image=None, return_full_sequence=False):
@@ -127,27 +223,61 @@ class CEMPlanner(Planner):
         Returns:
             Dictionary containing:
                 - 'actions': Planned action(s) (B, action_dim) or (B, horizon, action_dim)
-                - 'predicted_reward': Expected cumulative reward
+                - 'predicted_reward': Expected cumulative reward (B,)
                 - 'final_state': Final state after processing inputs
         """
         # TODO: Part 1.3 - Route forward pass to appropriate model
         ## Determine if using DreamerV3 or SimpleWorldModel and call appropriate method
-        pass
+        out = {}
+        planning_metrics = []
+        if self.model_type == 'dreamer':
+            init_state, text_goal = self._observe_dreamer(observations, prev_actions, text_goal)
+            batch = observations.shape[0]
+
+        elif self.model_type.lower() == 'simple':
+            batch = pose.shape[0]
+            init_state = {"pose": pose}
+            text_goal = None
+        else:
+            raise ValueError(f"Unknown model_type: {self.model_type}. Choose 'dreamer' or 'simple'.")
+        
+        actions = torch.zeros((batch, self.horizon, self.action_dim),device=self.device)
+        predicted_rewards = torch.zeros((batch,), device=self.device)
+        ## loop over batch and imagine trajectories -> return optimal action seq
+        # We have to loop over the batch since the pipeline downstream is not made to plan for 
+        # multiple initial positions in parallel. In the world model .forward(), the batches are used for
+        # the different samples of a single plan. Planning could be refactored to plan in parallel later.
+        for b in range(batch):
+            env_state = {key: value[b:b+1] for key, value in init_state.items()}
+            env_goal = text_goal[b:b+1] if text_goal is not None else None
+            actions[b], predicted_rewards[b] = self.plan(initial_state=env_state, text_goal=env_goal)
+            planning_metrics.append(dict(self.last_plan_metrics))
+
+        if not return_full_sequence:
+            actions = actions[:,0,:] #If we need to return only the first actions or if horizon is only 1
+        
+        out['actions'] = actions
+        out['predicted_reward'] = predicted_rewards
+        out['final_state'] = None
+        out['planning_metrics'] = planning_metrics
+        
+        return out
     
     def _forward_dreamer(self, observations, prev_actions, prev_state, return_full_sequence):
-        """Forward pass for DreamerV3 model."""
-        # TODO: Part 4.2 - Implement DreamerV3 forward pass for policy
-        ## Encode observations, roll through RSSM, and plan with policy from current state
-        pass
+        raise NotImplementedError('Dreamer CEM rollout is not available yet')
 
-        # [Imagine method remains mostly the same, ensuring valid input shapes for heads]
-    def preprocess_state(self, image):
-        """Preprocess observation image"""
-        # TODO: Preprocess image for input
-        ## Resize, normalize, and convert to channel-first format
-        pass
-
-
+ 
+    # # [Imagine method remains mostly the same, ensuring valid input shapes for heads]
+    # def preprocess_state(self, image):
+    #     """Preprocess observation image"""
+    #     # TODO: Preprocess image for input
+    #     ## Resize, normalize, and convert to channel-first format
+    #     pass 
+    
+    def reset(self):
+        self.prev_mean = torch.zeros(size=(self.distrib_dim,), dtype=torch.float32, device=self.device)
+        self.rssm_state = None
+    
 class PolicyPlanner(GRPBase):
     """
     Policy-based planner that uses a trained policy model to generate action sequences.
@@ -251,6 +381,9 @@ class RandomPlanner(GRPBase):
     Random action planner that generates random actions uniformly distributed between -1 and 1.
     Useful as a baseline for comparing planning algorithms.
     """
+    def reset(self):
+        pass
+
     def __init__(self, 
                  action_dim,
                  cfg):
