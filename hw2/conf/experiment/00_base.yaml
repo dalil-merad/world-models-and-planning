@@ -1,0 +1,55 @@
+# @package _global_
+model_type: simple
+use_random_data: false
+batch_size: 32
+learning_rate: 3e-4
+eval_interval: 10
+eval_vid_iters: 50
+
+experiment:
+  project: robot-learning-hw2
+
+use_policy:
+  enable: false
+  train_policy: false
+  policy_only: false
+  num_epochs: 500
+  learning_rate: 0.0002
+  checkpoints:
+    enable: false
+    path: ''
+
+world_model:
+  train_model: false
+  num_epochs: 1000
+  checkpoints:
+    enable: false
+    path: ''
+
+planner:
+  horizon: 10
+  num_iterations: 3
+  num_samples: 100
+  num_elites: 10
+  initialize_prev: false
+
+sim:
+  seed: 0
+  eval_episodes: 1
+  episode_length: 200
+  eval_tasks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  # Use the course checkout's bundled initial states.
+  libero_init_state_hf_repo: ''
+  libero_init_state_file: ''
+
+dataset:
+  split_seed: 42
+
+hydra:
+  job:
+    chdir: true
+  run:
+    dir: data/hw2/${experiment.name}/seed_${r_seed}/${now:%Y-%m-%d_%H-%M-%S-%f}
+  sweep:
+    dir: data/hw2/multirun/${now:%Y-%m-%d_%H-%M-%S-%f}
+    subdir: ${hydra.job.num}_${experiment.name}_seed_${r_seed}

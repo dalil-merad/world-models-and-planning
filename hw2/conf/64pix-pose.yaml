@@ -1,10 +1,29 @@
 defaults:
   - dataset: libero
+  - _self_
+  
+use_random_data: false # If true, the trainer will collect random trajectories and add them to the buffer, instead of training a world model and using it for planning.
+use_policy:  # If true, the trainer will train a policy network instead of a world model. The policy will be trained using behavior cloning on the collected trajectories.
+  enable: false
+  train_policy: false
+  policy_only: false # Evaluate the policy directly, without CEM or imagined rollouts.
+  num_epochs: 2500
+  learning_rate: 0.001
+  checkpoints:
+    enable: false
+    path: ''
 
 # Model selection: 'dreamer' or 'simple'
-model_type: 'simple'
-use_random_data: true # If true, the trainer will collect random trajectories and add them to the buffer, instead of training a world model and using it for planning.
-use_policy: true # If true, the trainer will train a policy network instead of a world model. The policy will be trained using behavior cloning on the collected trajectories.
+world_model:
+  type: 'simple'
+  use_text_goal : false # Only used for dreamer
+  legacy_image_range: false # Set true for Dreamer checkpoints trained on [-1, 1].
+  reconstruction_interval: 10 # Save validation previews at the first, every N, and final epoch. 0 disables.
+  train_model: true
+  num_epochs: 2500
+  checkpoints:
+    enable: false
+    path: ''
 
 # Loss coefficients for model training
 loss_coeffs:
@@ -16,33 +35,27 @@ loss_coeffs:
 planner:
   horizon: 12
   num_iterations: 3
-  num_samples: 100policy = nn.Sequential(
-            nn.Linear(7, 256),
-            nn.ReLU(),
-            nn.Linear(256, 256),
-            nn.ReLU(),
-            nn.Linear(256, 7)
-        )
-        policy.to(device)
+  num_samples: 100
   num_elites: 20
   temperature: 0.1
+  initial_temperature: 2.0 # First-round variance in standardized actions for CEMPlanner
   learning_rate: 0.001
+  initialize_prev: false # If true, CEM planner uses the previously executed plan as initialization for its distribution othrwise ~N(0,1)
 
 experiment:
-  name: mini_grp
-  project: mini-grp
+  name: hw2_simple
+  project: robot-learning-hw2
   description: "simple env with 64pix images and pose data"
 
 # Model type: "transformer" or "convnet" or "dataset" or "dense"
 model: 
   type: "transformer"
 
-batch_size: 256 # how many independent sequences will we process in parallel?
+batch_size: 8 # how many independent sequences will we process in parallel?
 max_block_size: 16 ## Tokens for langauge processing
 vocab_size: 32 ## Will be overidden by code
 n_patches: 8
 patch_size: 8
-max_iters: 2500
 eval_interval: 100 # How often to run eval over the validation set
 learning_rate: 3e-4
 lr_schedule: linear ## ['inverse_sqrt', 'linear']
@@ -65,8 +78,11 @@ gradient_accumulation_steps: 1
 
 simEval: ["libero"] # "simpler_env" or "libero"
 sim:
+  video_interval: null # null records every evaluation, 0 records the final one, milestones records first/middle/final
+  warmup_steps: 0 # Open-gripper settling steps before planning
+  seed: 0
   eval_episodes: 1
-  eval_tasks: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]  # which tasks to eval on
+  eval_tasks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]  # which tasks to eval on
   episode_length: 100
   task_set: "libero_spatial"
   libero_init_state_file: "/openvla/experiments/robot/libero/libero_spatial_init_states_and_goals.hdf" # Path to HDF5 file containing initial states for LIBERO tasks.
