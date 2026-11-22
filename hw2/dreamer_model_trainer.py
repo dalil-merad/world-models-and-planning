@@ -398,6 +398,16 @@ def my_main(cfg: DictConfig):
             and not cfg.dataset.encode_with_t5):
         raise ValueError("Dreamer text conditioning requires dataset.encode_with_t5=true.")
 
+    if cfg.use_policy.enable and model_type.lower() == 'dreamer':
+        checkpoint = cfg.world_model.checkpoints
+        if not checkpoint.enable or not checkpoint.path:
+            raise ValueError(
+                "The Dreamer policy requires a trained world model. Enable "
+                "world_model.checkpoints.enable and set world_model.checkpoints.path."
+            )
+        if not Path(checkpoint.path).is_file():
+            raise FileNotFoundError(f"Dreamer world-model checkpoint not found: {checkpoint.path}")
+
     # Initialize the model using factory
     img_shape = [3, 64, 64]
     model = create_model(model_type, img_shape, action_dim=7, device=device, cfg=cfg)
@@ -410,7 +420,39 @@ def my_main(cfg: DictConfig):
     # Wrap model for unified training interface
     model_wrapper = ModelTrainingWrapper(model, model_type, device)
     
-    planner = CEMPlanner(model, action_dim=7, cfg=cfg)
+    # Initialize planner (works with both model types through the model interface)
+    if cfg.use_policy.enable:
+        print("[info] Using policy-based planner (CEMPlanner with policy)")
+        import torch.nn as nn
+        policy_input_dim = 7
+        policy_output_dim = 14
+        policy = nn.Sequential(
+            nn.Linear(policy_input_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+            nn.Linear(256, policy_output_dim)
+        )
+        if cfg.use_policy.checkpoints.enable:
+            # If a policy was already trained load it
+            policy.load_state_dict(torch.load(
+                cfg.use_policy.checkpoints.path, map_location=device, weights_only=True,
+            ))
+            policy.train()
+
+        policy.to(device)
+        planner = PolicyPlanner(
+            model, 
+            policy_model=policy,
+            action_dim=7,
+            cfg=cfg
+        )
+    else:
+        planner = CEMPlanner(
+            model, 
+            action_dim=7,
+            cfg=cfg
+        )
 
     include_images = model_wrapper.model_type == 'dreamer'
     # Use Hugging Face dataset by default for portability; fall back to local HDF5 if requested.
@@ -442,6 +484,8 @@ def my_main(cfg: DictConfig):
     loaded_checkpoints = {}
     if cfg.world_model.checkpoints.enable:
         loaded_checkpoints['world_model'] = checkpoint_id(cfg.world_model.checkpoints.path)
+    if cfg.use_policy.enable and cfg.use_policy.checkpoints.enable:
+        loaded_checkpoints['policy'] = checkpoint_id(cfg.use_policy.checkpoints.path)
     run_metadata = {
         'seed': cfg.r_seed, 'split_seed': cfg.dataset.split_seed,
         'train_episode_indices': list(dataset.indices),
@@ -496,6 +540,127 @@ def my_main(cfg: DictConfig):
         total_iters=max(1, cfg.world_model.num_epochs)
     )
     completed_epochs = 0
+    # We will train in multiple phases. First train the policy with behavior cloning 
+    # then freeze the policy once fully trained. Using a fixed/trained policy to initialize CEM 
+    # at each evaluation makes changes across epochs easier to attribute to the world model.
+    
+    # Phase 1: behavior cloning
+    best_policy_epoch = None
+    best_policy_val_loss = math.inf
+    if cfg.use_policy.enable and cfg.use_policy.train_policy:
+        @torch.no_grad()
+        def policy_embeddings(images, text_goals):
+            images = images.to(device, non_blocking=True)
+            img_embed = model.encode_images(
+                model_wrapper.preprocess_dataset_images(images))
+            goal_embed = None
+            if cfg.world_model.use_text_goal:
+                goal_embed = model.encode_text_goal(text_goals, tokenizer=model.tokenizer, text_model=model.text_model)
+            return dict(img_embed=img_embed, goal_embed=goal_embed)
+
+        model.eval()
+        policy_train_loader, policy_val_loader = train_loader, val_loader
+        for epoch in range(cfg.use_policy.num_epochs):
+            planner.policy.train()
+            train_loss_sum = 0.0
+            train_transitions = 0
+            policy_sums, policy_counts = {}, {}
+
+            for batch_num,batch in enumerate(policy_train_loader):
+                images, actions, rewards, dones, poses, mask = batch[:6]
+                embeddings = policy_embeddings(images, batch[6]) if model_type.lower() == 'dreamer' else {}
+
+                actions = actions.to(device, non_blocking=True)
+                poses = poses.to(device, non_blocking=True)
+                mask = mask.to(device, non_blocking=True)
+
+                poses = model.encode_pose(poses)
+                actions = model.encode_action(actions)
+
+                train_loss = planner.update(
+                    poses, actions, mask, **embeddings,
+                    step_optimizer=(batch_num == len(policy_train_loader) - 1),
+                )
+                num_transitions = int(mask.sum().item())
+                train_loss_sum += train_loss.item() * num_transitions
+                train_transitions += num_transitions
+                record_metrics(
+                    policy_sums, policy_counts, planner.last_metrics,
+                    {name: planner.last_metric_weights.get(name, num_transitions)
+                     for name in planner.last_metrics},
+                )
+
+            metrics = {
+                'seed': cfg.r_seed,
+                'policy_epoch': epoch + 1,
+                'train_loss': train_loss_sum / train_transitions,
+                'policy/train_transitions': train_transitions,
+                'policy_learning_rate': planner.scheduler.get_last_lr()[0],
+            }
+            metrics.update({f'policy/train_{name}': value / policy_counts[name]
+                            for name, value in policy_sums.items()})
+
+            if epoch % cfg.eval_interval == 0:
+                planner.policy.eval()
+                val_loss_sum = 0.0
+                val_transitions = 0
+                val_sums, val_counts = {}, {}
+
+                for batch_num,batch in enumerate(policy_val_loader):
+                    images, actions, rewards, dones, poses, mask = batch[:6]
+                    actions = actions.to(device, non_blocking=True)
+                    poses = poses.to(device, non_blocking=True)
+                    mask = mask.to(device, non_blocking=True)
+
+                    poses = model.encode_pose(poses)
+                    actions = model.encode_action(actions)
+
+                    num_transitions = int(mask.sum().item())
+                    if num_transitions == 0:
+                        continue
+                    if model_type.lower() == 'dreamer':
+                        embeddings = policy_embeddings(images, batch[6])
+                        val_loss = planner.evaluate_policy(poses, actions, mask, **embeddings)
+                    else:
+                        val_loss = planner.evaluate_policy(poses[mask], actions[mask])
+                    val_loss_sum += val_loss.item() * num_transitions
+                    val_transitions += num_transitions
+                    record_metrics(
+                        val_sums, val_counts, planner.last_metrics,
+                        {name: planner.last_metric_weights.get(name, num_transitions)
+                         for name in planner.last_metrics},
+                    )
+
+                epoch_val_loss = val_loss_sum / val_transitions
+                metrics['val_loss'] = epoch_val_loss
+                metrics['policy/val_transitions'] = val_transitions
+                metrics.update({f'policy/val_{name}': value / val_counts[name]
+                                for name, value in val_sums.items()})
+                if math.isfinite(epoch_val_loss) and epoch_val_loss < best_policy_val_loss:
+                    torch.save(planner.policy.state_dict(), 'policy.pth.tmp')
+                    os.replace('policy.pth.tmp', 'policy.pth')
+                    best_policy_epoch = epoch + 1
+                    best_policy_val_loss = epoch_val_loss
+
+            log_metrics(metrics, wandb)
+
+        if cfg.use_policy.num_epochs > 0 and best_policy_epoch is None:
+            raise RuntimeError('Policy training produced no finite validation loss')
+        del policy_train_loader, policy_val_loader
+
+    # We stop maintaining compute graph for policy since trained already
+    if cfg.use_policy.enable:
+        planner.policy.eval()
+        planner.policy.requires_grad_(False)
+        if best_policy_epoch is None:
+            torch.save(planner.policy.state_dict(), 'policy.pth')
+        else:
+            planner.policy.load_state_dict(torch.load('policy.pth', map_location=device, weights_only=True))
+            run_metadata['policy_selection'] = {'epoch': best_policy_epoch, 'val_loss': best_policy_val_loss}
+        run_metadata['checkpoints']['policy'] = checkpoint_id('policy.pth')
+        with open('run_metadata.json', 'w') as handle:
+            json.dump(run_metadata, handle, indent=2)
+
     # Phase 2: World model training loop
     tokenizer = getattr(model, 'tokenizer', None)
     text_model = getattr(model, 'text_model', None)

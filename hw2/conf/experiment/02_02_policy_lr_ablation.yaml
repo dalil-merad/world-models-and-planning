@@ -1,0 +1,10 @@
+# @package _global_
+defaults:
+  - 02_01_policy_training
+  - _self_
+
+experiment:
+  name: q2_policy_lr_ablation
+  description: Policy training ablation; reduce learning rate from 0.001 to 0.0003.
+use_policy:
+  learning_rate: 3e-4

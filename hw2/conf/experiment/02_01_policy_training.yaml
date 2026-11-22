@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - 00_base
+  - _self_
+
+experiment:
+  name: q2_policy_training
+  description: Train the pose policy with behavior cloning, then evaluate it directly.
+use_policy:
+  enable: true
+  train_policy: true
+  policy_only: true

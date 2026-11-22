@@ -278,7 +278,7 @@ class CEMPlanner(Planner):
         self.prev_mean = torch.zeros(size=(self.distrib_dim,), dtype=torch.float32, device=self.device)
         self.rssm_state = None
     
-class PolicyPlanner(GRPBase):
+class PolicyPlanner(CEMPlanner):
     """
     Policy-based planner that uses a trained policy model to generate action sequences.
     Rolls out the policy over a horizon by predicting actions and states at each timestep.
@@ -301,39 +301,230 @@ class PolicyPlanner(GRPBase):
         """
         # TODO: Part 2.2 - Initialize Policy planner
         ## Set up world model, policy model, optimizer, and scheduler
-        pass
+        
+        super().__init__(world_model, action_dim, cfg)
+        self.policy = policy_model
+        self.binary_gripper = self.model_type == 'dreamer' and getattr(cfg.use_policy, 'binary_gripper', False)
+        self.arm_std = float(getattr(cfg.use_policy, 'arm_std', 1.0))
+        self.release_weight = float(getattr(cfg.use_policy, 'release_weight', 4.0))
+        if self.binary_gripper and not all(isfinite(x) and x > 0 for x in (self.arm_std, self.release_weight)):
+            raise ValueError('arm_std and release_weight must be positive and finite.')
+        self.last_metric_weights = {}
 
-    def update(self, states, actions):
+        # Training utils for the policy
+        self.optimizer = torch.optim.Adam(policy_model.parameters(), lr=cfg.use_policy.learning_rate)
+        self.scheduler = torch.optim.lr_scheduler.LinearLR(
+                            self.optimizer, 
+                            start_factor=1.0,  # Start at full learning rate
+                            end_factor=0.01,    # End at 0 learning rate
+                            total_iters=max(1, cfg.use_policy.num_epochs)
+                        )
+        self.loss = nn.GaussianNLLLoss()
+        self.iter = 0
+        self._accumulated_transitions = 0
+
+    def update(self, poses, actions, mask, img_embed=None,goal_embed= None, step_optimizer=True):
         """
-        Docstring for update
         Update the policy model using collected states and actions.
         
-        :param self: Description
-        :param states: Description
-        :param actions: Description
+        Args:
+            poses: Pose tensor of shape (B,Padded_seq_len, pose_dim)
+            actions: Action tensor of shape (B,Padded_seq_len, action_dim)
+            mask: Mask that represents the valid transitions in every episode of the batch B (B,Padded_seq_len)
+            img_embed: 
+            goal_embed: goal embeddings of shape (B,t5_embed_dim)
+            step_optimizer: Accumulate gradients on every call; apply the average
+                gradient and advance the scheduler only when True. Set True on
+                the last batch for one optimizer step per epoch.
         """
         # TODO: Part 2.2 - Implement policy training
         ## Train the policy using behavior cloning on collected state-action pairs
-        pass
+        num_transitions = int(mask.sum().item())
+        if num_transitions == 0:
+            raise ValueError("Policy update requires at least one valid transition")
 
-    
-    def plan(self, initial_state, return_best_sequence=True):
+        loss = self._policy_loss(poses, actions, mask, img_embed, goal_embed)
+
+        # Accumulate sums so unequal batch/episode lengths get equal weight per
+        # transition. Normalize once, immediately before the optimizer step.
+        (loss * num_transitions).backward()
+        self._accumulated_transitions += num_transitions
+
+        if step_optimizer:
+            for parameter in self.policy.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.div_(self._accumulated_transitions)
+            self.optimizer.step()
+            self.scheduler.step()
+            self.optimizer.zero_grad()
+            self._accumulated_transitions = 0
+            self.iter += 1
+
+        return loss.detach()
+
+    def _action_loss(self, mean, log_std, actions):
+        var = (2.0 * log_std).exp() + 0.02**2
+        std = var.sqrt()
+        self.last_metrics = {
+            'action_mse': (mean - actions).square().mean().detach(),
+            'std_mean': std.mean().detach(),
+            'std_min': std.min().detach(),
+            'std_max': std.max().detach(),
+        }
+        return self.loss(mean, actions, var=var)
+
+    def _binary_action_loss(self, predictions, actions, mask):
+        if mask is None:
+            mask = torch.ones_like(actions[..., 0], dtype=torch.bool)
+        arm_mean = predictions[..., :-1]
+        close_logit = predictions[..., -1]
+        raw_actions = self.wm.decode_action(actions)
+        close = (raw_actions[..., -1] > 0) & mask
+        closed_before = close.cumsum(dim=1) - close.long() > 0
+        approach = mask & ~closed_before & ~close
+        release = mask & closed_before & ~close
+
+        arm_loss = self.loss(arm_mean[mask], actions[..., :-1][mask],
+                             var=torch.full_like(arm_mean[mask], self.arm_std**2))
+        gripper_loss = nn.functional.binary_cross_entropy_with_logits(
+            close_logit[mask], close[mask].to(close_logit.dtype), reduction='none')
+        weights = torch.where(release[mask], self.release_weight, 1.0)
+        gripper_loss = (weights * gripper_loss).mean()
+
+        with torch.no_grad():
+            predicted_close = close_logit >= 0
+            self.last_metrics = {
+                'arm_nll': arm_loss.detach(),
+                'gripper_bce': gripper_loss.detach(),
+                'gripper_accuracy': (predicted_close[mask] == close[mask]).float().mean(),
+            }
+            self.last_metric_weights = {}
+            if approach.any():
+                arm_and_placeholder = torch.cat((arm_mean, actions[..., -1:]), dim=-1)
+                raw_xyz = self.wm.decode_action(arm_and_placeholder)[..., :3]
+                self.last_metrics['pregrasp_xyz_mse'] = (raw_xyz[approach] - raw_actions[..., :3][approach]).square().mean()
+                self.last_metric_weights['pregrasp_xyz_mse'] = int(approach.sum().item())
+            if release.any():
+                self.last_metrics['release_recall'] = (~predicted_close[release]).float().mean()
+                self.last_metric_weights['release_recall'] = int(release.sum().item())
+        return arm_loss + gripper_loss
+
+    def _bound_actions(self, actions):
+        raw_actions = self.wm.decode_action(actions).clamp(-1.0, 1.0)
+        if self.binary_gripper:
+            raw_actions[..., -1] = torch.where(raw_actions[..., -1] >= 0, 1.0, -1.0)
+        return self.wm.encode_action(raw_actions)
+
+    def _policy_action_distribution(self, features):
+        outputs = self.policy(features)
+        if not self.binary_gripper:
+            mean, log_std = outputs.chunk(2, dim=-1)
+            return mean, (2.0 * log_std).exp() + 0.02**2
+
+        arm_mean, close_logit = outputs[..., :-1], outputs[..., -1:]
+        close_prob = close_logit.sigmoid()
+        raw_open = torch.zeros_like(outputs)
+        raw_open[..., -1] = -1
+        raw_close = raw_open.clone()
+        raw_close[..., -1] = 1
+        opened = self.wm.encode_action(raw_open)[..., -1:]
+        closed = self.wm.encode_action(raw_close)[..., -1:]
+        grip_mean = torch.lerp(opened, closed, close_prob)
+        grip_var = (closed - opened).square() * close_prob * (1 - close_prob)
+        return (torch.cat((arm_mean, grip_mean), dim=-1),
+                torch.cat((torch.full_like(arm_mean, self.arm_std**2), grip_var), dim=-1))
+
+    def _policy_loss(self, poses, actions, mask, img_embed, goal_embed):
+        if self.model_type == 'dreamer':
+            batch, steps = actions.shape[:2]
+            prev_actions = torch.cat((torch.zeros_like(actions[:, :1]), actions[:, :-1]), dim=1)
+            with torch.no_grad():
+                state = self.wm.get_initial_state(batch, actions.device)
+                goal = self.wm.goal_proj(goal_embed) if self.cfg.world_model.use_text_goal else None
+                features = []
+                for t in range(steps):
+                    state = self.wm.rssm_step(state, prev_actions[:, t], img_embed[:, t])
+                    features.append(self._extract_features(state, goal))
+                inputs = torch.stack(features, dim=1)
+        else:
+            inputs = poses
+
+        if self.binary_gripper:
+            return self._binary_action_loss(self.policy(inputs), actions, mask)
+
+        if mask is not None:
+            inputs = inputs[mask]
+            actions = actions[mask]
+        mean, log_std = self.policy(inputs).chunk(2, dim=-1)
+        return self._action_loss(mean, log_std, actions)
+
+    @torch.no_grad()
+    def evaluate_policy(self, states, actions, mask=None, img_embed=None, goal_embed=None):
+        return self._policy_loss(states.to(self.device), actions.to(self.device), mask, img_embed, goal_embed)
+
+    def _extract_features(self, initial_state, text_goal=None):
         """
-        Plan action sequences by rolling out the policy model over the horizon.
+        Helper method to build the features from the initial_state dict for both Dreamer and SimpleWorldModel 
+        
+        Args:
+            initial_state: Dictionary containing initial state 
+                                      - For DreamerV3: {'h', 'z', 'z_probs'}
+                                      - For SimpleWorldModel: {'pose'} 
+        
+        Returns:
+            features: torch tensor containing the apporpriate features for each WM
+        """
+        if self.model_type == 'simple':
+            return initial_state['pose']
+        else:
+            features = torch.cat((initial_state['h'], initial_state['z'].flatten(start_dim=1)), dim=-1)
+            return features if text_goal is None else torch.cat((features, text_goal), dim=-1)
+
+    def _imagine_step(self, state, action):
+        if self.model_type == "simple":
+            next_pose, _ = self.wm(state["pose"], action)
+            return {"pose": next_pose}
+        else:
+            # rssm_step returns the next state dictionary.
+            return self.wm.rssm_step(state, action, embed=None)
+        
+    @torch.no_grad()
+    def _initialize_distribution(self, initial_state, text_goal=None):
+        """
+        Helper method to initialize the distribution when planning.
         
         Args:
             initial_state: Dictionary containing initial state 
                           - For DreamerV3: {'h', 'z', 'z_probs'}
-                          - For SimpleWorldModel: {'pose'}
-            return_best_sequence: If True, returns the planned sequence (unused here for consistency)
-            
+                          - For SimpleWorldModel: {'pose'}            
         Returns:
-            actions: Tensor of shape (horizon, action_dim) with the planned action sequence
-            total_reward: Float value of the sum of predicted rewards
+            mean: Flattened action means of shape (horizon * action_dim,)
+            variance: Per-action variances of shape (horizon * action_dim,)
         """
-        # TODO: Part 2.2 - Implement policy rollout planning
-        ## Roll out the policy over the horizon, predicting actions and accumulating rewards
-        pass
+        mean = torch.zeros(size=(self.distrib_dim,), dtype=torch.float32, device=self.device)
+        variance = torch.ones_like(mean)
+        state = initial_state
+
+        for h in range(self.horizon):
+            features = self._extract_features(state, text_goal)
+            action_mean, action_variance = self._policy_action_distribution(features)
+            bounded_mean = self._bound_actions(action_mean)
+
+            start = h * self.action_dim
+            end = start + self.action_dim
+            variance[start:end] = action_variance.flatten().clamp_min(1e-4)
+            mean[start:end] = bounded_mean
+            if self.binary_gripper:
+                mean[end - 1] = action_mean[..., -1].flatten()[0]
+
+            if h < self.horizon - 1:
+                state = self._imagine_step(state, bounded_mean)
+        return mean, variance
+
+    
+    @torch.no_grad()
+    def plan(self, initial_state, return_best_sequence=True, text_goal=None):
+        raise NotImplementedError('Policy-guided CEM is not available yet')
     
     def forward(self, observations=None, prev_actions=None, prev_state=None,
                 mask_=True, pose=None, last_action=None,
@@ -361,19 +552,54 @@ class PolicyPlanner(GRPBase):
         """
         # TODO: Part 2.2 - Route forward pass to appropriate model
         ## Determine if using DreamerV3 or SimpleWorldModel and call appropriate method
-        pass
-    
-    def _forward_dreamer(self, observations, prev_actions, prev_state, return_full_sequence):
-        """Forward pass for DreamerV3 model."""
-        # TODO: Part 4.2 - Implement DreamerV3 forward pass for policy
-        ## Encode observations, roll through RSSM, and plan with policy from current state
-        pass
+        if self.model_type == 'dreamer' and not self.cfg.use_policy.policy_only:
+            return super().forward(observations=observations, prev_actions=prev_actions,
+                                   text_goal=text_goal, return_full_sequence=return_full_sequence)
+        if self.cfg.use_policy.policy_only:
+            with torch.no_grad():
+                if self.model_type == 'dreamer':
+                    state, goal = self._observe_dreamer(observations, prev_actions, text_goal)
+                    features = self._extract_features(state, goal)
+                else:
+                    features = pose.reshape(pose.shape[0], -1)
+                mean, _ = self._policy_action_distribution(features)
+                actions = self._bound_actions(mean)
+            return {
+                'actions': actions.unsqueeze(1) if return_full_sequence else actions,
+                'predicted_reward': None,
+                'final_state': None,
+                'planning_metrics': [],
+            }
+        out = {}
+        planning_metrics = []
+        if self.model_type.lower() == 'simple':
+            batch = pose.shape[0]
+            actions = torch.zeros((batch, self.horizon, self.action_dim),device=self.device)
+            predicted_rewards = torch.zeros((batch,), device=self.device)
+            # We have to loop over the batch since the pipeline downstream is not made to plan for 
+            # multiple initial positions in parallel. In the world model .forward(), the batches are used for
+            # the different samples of a single plan. Planning could be refactored to plan in parallel later.
+            for B in range(pose.shape[0]):
+                 actions[B], predicted_rewards[B] = self._forward_simple(pose[B],return_full_sequence) # Returns: (horizon, action_dim) , float 
+                 planning_metrics.append(dict(self.last_plan_metrics))
+            if not return_full_sequence:
+                actions = actions[:,0,:] #If we need to return only the first actions or if horizon is only 1
+            out['actions'] = actions
+            out['predicted_reward'] = predicted_rewards
+            out['final_state'] = None
+            out['planning_metrics'] = planning_metrics
+        else:
+            raise ValueError(f"Unknown model_type: {self.model_type}. Choose 'dreamer' or 'simple'.")
+
+        return out
     
     def _forward_simple(self, pose, return_full_sequence):
         """Forward pass for SimpleWorldModel."""
         # TODO: Part 2.2 - Implement SimpleWorldModel forward pass for policy
         ## Plan from current pose using policy with SimpleWorldModel
-        pass
+        actions, predicted_reward = self.plan(initial_state={"pose": pose.reshape(1, -1)})
+
+        return actions, predicted_reward
 
 
 class RandomPlanner(GRPBase):

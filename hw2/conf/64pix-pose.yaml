@@ -4,8 +4,8 @@ defaults:
   
 use_random_data: false # If true, the trainer will collect random trajectories and add them to the buffer, instead of training a world model and using it for planning.
 use_policy:  # If true, the trainer will train a policy network instead of a world model. The policy will be trained using behavior cloning on the collected trajectories.
-  enable: false
-  train_policy: false
+  enable: true
+  train_policy: true
   policy_only: false # Evaluate the policy directly, without CEM or imagined rollouts.
   num_epochs: 2500
   learning_rate: 0.001

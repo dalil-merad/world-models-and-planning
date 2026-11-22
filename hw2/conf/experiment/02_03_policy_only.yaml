@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - 00_base
+  - _self_
+
+experiment:
+  name: q2_policy_only
+  description: Evaluate a saved policy without CEM or imagined rollouts.
+use_policy:
+  enable: true
+  policy_only: true
+  checkpoints:
+    enable: true
+    path: ???
