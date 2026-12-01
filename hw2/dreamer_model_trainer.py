@@ -20,10 +20,10 @@ from planning import CEMPlanner, PolicyPlanner, RandomPlanner
 from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv, DenseRewardEnv
 import random
-from sim_eval import eval_libero
+from sim_eval import collect_libero_pose_rollouts, eval_libero
 from collections import deque
 from torch.nn.utils.rnn import pad_sequence
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import ConcatDataset, DataLoader, random_split
 
 
 def seed_worker(worker_id):
@@ -199,10 +199,11 @@ class CircularBufferDataset(torch.utils.data.Dataset):
     """Circular buffer dataset that holds up to max_trajectories.
     When full, oldest trajectories are overwritten.
     """
-    def __init__(self, cfg=None, data_dir=None):
+    def __init__(self, cfg=None, data_dir=None, *, include_images=True):
         self.trajectories = []
         self.write_idx = 0
         self._cfg=cfg
+        self.include_images = include_images
 
         if data_dir is None:
             data_dir = getattr(cfg, 'data_dir', None)
@@ -215,38 +216,42 @@ class CircularBufferDataset(torch.utils.data.Dataset):
             dataset = LIBERODatasetLeRobot(
                 repo_id=cfg.dataset.to_name,
                 transform=transforms.ToTensor(),
-                cfg=cfg
+                cfg=cfg,
+                include_images=include_images,
             )
         else:
-            data_dir = getattr(cfg.dataset, 'data_dir', '/network/projects/real-g-grp/libero/targets_clean/')
-            dataset = LIBERODataset(data_dir, transform=transforms.ToTensor())
+            dataset = LIBERODataset(data_dir, transform=transforms.ToTensor(), include_images=include_images)
         num_to_load = min(len(dataset), self._cfg.dataset.buffer_size)
+        self.dataset_fingerprint = getattr(dataset, 'dataset_fingerprint', None)
         if num_to_load == 0:
             return
 
         indices = np.random.choice(len(dataset), size=num_to_load, replace=False)
         for idx in range(num_to_load):
-            images, actions, rewards, dones, poses = dataset[idx]
+            sample = dataset[idx]
+            images, actions, rewards, dones, poses = sample[:5]
 
             # dones = np.zeros_like(rewards)
             # dones[-1] = 1
 
             self.add_trajectory(
-                np.array(images),
+                np.asarray(images) if include_images else None,
                 np.array(actions),
                 np.array(rewards),
                 np.array(dones),
-                np.array(poses)
+                np.array(poses),
+                text_goal=sample[5] if len(sample) > 5 else None,
             )
         
-    def add_trajectory(self, images, actions, rewards, dones, poses):
+    def add_trajectory(self, images, actions, rewards, dones, poses, *, text_goal=None):
         """Add a trajectory to the buffer. Overwrites oldest if full."""
         trajectory = {
-            'images': torch.from_numpy(images),
+            'images': torch.from_numpy(images) if self.include_images else None,
             'actions': torch.from_numpy(actions),
-            'rewards': torch.from_numpy(rewards),
+            'rewards': torch.from_numpy(rewards).float(),
             'dones': torch.from_numpy(dones),
-            'poses': torch.from_numpy(poses)
+            'poses': torch.from_numpy(poses),
+            'text_goal': text_goal,
         }
         
         if len(self.trajectories) < self._cfg.dataset.buffer_size:
@@ -261,7 +266,7 @@ class CircularBufferDataset(torch.utils.data.Dataset):
     
     def __getitem__(self, idx):
         traj = self.trajectories[idx]
-        return traj['images'], traj['actions'], traj['rewards'], traj['dones'], traj['poses']
+        return traj['images'], traj['actions'], traj['rewards'], traj['dones'], traj['poses'], traj.get('text_goal')
 
 from datasets import load_dataset
 import datasets
@@ -455,20 +460,31 @@ def my_main(cfg: DictConfig):
         )
 
     include_images = model_wrapper.model_type == 'dreamer'
-    # Use Hugging Face dataset by default for portability; fall back to local HDF5 if requested.
-    if cfg.dataset.load_dataset:
-        dataset = LIBERODatasetLeRobot(
-            repo_id=cfg.dataset.to_name,
-            transform=transforms.ToTensor(),
-            cfg=cfg,
-            include_images=include_images,
-        )
+    freeze_rollout_mix = getattr(cfg.sim, 'freeze_rollout_mix', False)
+    if freeze_rollout_mix and (model_wrapper.model_type != 'simple' or cfg.use_policy.enable
+                               or not cfg.world_model.train_model or cfg.world_model.num_epochs <= 0):
+        raise ValueError("sim.freeze_rollout_mix requires SimpleWorldModel training with plain CEM")
+    online_collection = cfg.use_random_data and not freeze_rollout_mix
+    # Initialize circular buffer dataset
+    if online_collection:
+        print("[info] Using CircularBufferDataset with random data collection")
+        dataset = CircularBufferDataset(cfg=cfg, include_images=include_images)
+        print(f"[info] Initialized buffer with {len(dataset)} trajectories")
     else:
-        data_dir = getattr(cfg.dataset, 'data_dir', '/network/projects/real-g-grp/libero/targets_clean/')
-        dataset = LIBERODataset(
-            data_dir, transform=transforms.ToTensor(), include_images=include_images,
-        )
-
+        # Use Hugging Face dataset by default for portability; fall back to local HDF5 if requested.
+        if cfg.dataset.load_dataset:
+            dataset = LIBERODatasetLeRobot(
+                repo_id=cfg.dataset.to_name,
+                transform=transforms.ToTensor(),
+                cfg=cfg,
+                include_images=include_images,
+            )
+        else:
+            data_dir = getattr(cfg.dataset, 'data_dir', '/network/projects/real-g-grp/libero/targets_clean/')
+            dataset = LIBERODataset(
+                data_dir, transform=transforms.ToTensor(), include_images=include_images,
+            )
+    
     # Making splits for a small held-out validation set
     n_val = max(1, int(cfg.dataset.val_split* len(dataset)))
     n_train = len(dataset)- n_val
@@ -502,9 +518,32 @@ def my_main(cfg: DictConfig):
         'config': OmegaConf.to_container(cfg, resolve=True),
     }
 
+    rollout_validation = None
+    if freeze_rollout_mix:
+        demo_steps = sum(len(sample[1]) for sample in dataset)
+        model.eval()
+        rollout_train, rollout_validation, rollout_summary = collect_libero_pose_rollouts(planner, cfg, demo_steps)
+        rollout_steps = sum(len(sample[1]) for sample in rollout_train)
+        run_metadata['frozen_rollout_mix'] = {
+            **rollout_summary,
+            'demo_train_steps': demo_steps,
+            'rollout_train_steps': rollout_steps,
+            'rollout_validation_steps': sum(len(sample[1]) for sample in rollout_validation),
+        }
+        dataset = ConcatDataset([dataset, rollout_train])
+        print(f"[info] Frozen training mix: {demo_steps} demonstration steps and {rollout_steps} rollout steps")
+
     with open('run_metadata.json', 'w') as handle:
         json.dump(run_metadata, handle, indent=2)
     open('training_logs.jsonl', 'w').close()
+
+    if online_collection:
+        # Snapshot validation before the circular buffer starts overwriting slots.
+        buffer = dataset.dataset
+        val_dataset = [buffer[i] for i in val_dataset.indices]
+        buffer.trajectories = [buffer.trajectories[i] for i in dataset.indices]
+        buffer.write_idx = 0
+        dataset = buffer
 
     OmegaConf.save(cfg, 'training_config.yaml')
 
@@ -528,6 +567,12 @@ def my_main(cfg: DictConfig):
         worker_init_fn=seed_worker,
     )
     validation_loaders = {'val': val_loader}
+    if rollout_validation is not None:
+        validation_loaders['val_rollout'] = DataLoader(
+            rollout_validation, batch_size=batch_size, collate_fn=collate_fn,
+            generator=torch.Generator().manual_seed(cfg.r_seed + 2),
+        )
+
     cfg.policy.sequence_length = 16
     # Define optimizer and loss function
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
@@ -755,7 +800,7 @@ def my_main(cfg: DictConfig):
         metrics['world_model/epoch'] = epoch + 1
         metrics['world_model/learning_rate'] = scheduler.get_last_lr()[0]
         final_epoch = run_epoch == cfg.world_model.num_epochs - 1
-        validate = run_epoch % cfg.eval_interval == 0 or final_epoch
+        validate = run_epoch % cfg.eval_interval == 0 or (freeze_rollout_mix and final_epoch)
         if validate:
             model.eval()
             with torch.no_grad():
@@ -803,11 +848,29 @@ def my_main(cfg: DictConfig):
             with open('run_metadata.json', 'w') as handle:
                 json.dump(run_metadata, handle, indent=2)
             print("[info] Starting evaluation on LIBERO tasks...")
+            collect_rollouts = online_collection and scheduled_eval
             data = eval_libero(planner, device, cfg, iter_=epoch, log_dir="./",
                                tokenizer=tokenizer, text_model=text_model,
                                wandb=wandb, checkpoint_ids=run_metadata['checkpoints'],
-                               collect_observations=False,
+                               collect_observations=include_images and collect_rollouts,
                                collect_infos=False, save_videos=save_videos)
+            if collect_rollouts:
+                # Add simulator evaluation rollouts to the training buffer.
+                task_suite = benchmark.get_benchmark_dict()[cfg.sim.task_set]()
+                for traj in data['traj']:
+                    dones = np.zeros_like(traj['rewards'])
+                    if traj['success'] and dones.size:
+                        dones[-1] = 1
+
+                    observations = None
+                    if include_images:
+                        # Store in the demo orientation so shared preprocessing restores the simulator view.
+                        observations = np.flip(np.asarray(traj.pop('observations')), axis=-2).copy()
+
+                    dataset.add_trajectory(observations, np.array(traj['actions']),
+                                           np.array(traj['rewards']), dones, np.array(traj['poses']),
+                                           text_goal=task_suite.get_task(traj['task_id']).language)
+                print(f"[info] Added evaluation rollouts to buffer. Current buffer size: {len(dataset)}")
             del data
 
 if __name__ == '__main__':

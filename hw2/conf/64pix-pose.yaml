@@ -2,7 +2,7 @@ defaults:
   - dataset: libero
   - _self_
   
-use_random_data: false # If true, the trainer will collect random trajectories and add them to the buffer, instead of training a world model and using it for planning.
+use_random_data: true # If true, the trainer will collect random trajectories and add them to the buffer, instead of training a world model and using it for planning.
 use_policy:  # If true, the trainer will train a policy network instead of a world model. The policy will be trained using behavior cloning on the collected trajectories.
   enable: true
   train_policy: true
@@ -80,6 +80,7 @@ simEval: ["libero"] # "simpler_env" or "libero"
 sim:
   video_interval: null # null records every evaluation, 0 records the final one, milestones records first/middle/final
   warmup_steps: 0 # Open-gripper settling steps before planning
+  freeze_rollout_mix: false # Collect one rollout step per demo step before training
   seed: 0
   eval_episodes: 1
   eval_tasks: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]  # which tasks to eval on

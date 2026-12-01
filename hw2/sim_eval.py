@@ -31,6 +31,82 @@ def pose_from_observation(info):
 
 @preserve_rng()
 @torch.no_grad()
+def collect_libero_pose_rollouts(planner, cfg, train_steps):
+    """Collect once from the initial planner, with separate benchmark resets for validation."""
+    from libero.libero import benchmark
+    from libero.libero.envs import DenseRewardEnv
+    from libero.libero.utils import get_libero_path
+
+    if len(cfg.sim.eval_tasks) != 1:
+        raise ValueError("Frozen rollout collection requires a single sim.eval_tasks entry")
+    if cfg.sim.libero_init_state_hf_repo or cfg.sim.libero_init_state_file:
+        raise ValueError("Frozen rollout collection uses the bundled LIBERO initial states")
+    warmup_steps = getattr(cfg.sim, 'warmup_steps', 0)
+    if train_steps <= 0 or cfg.sim.episode_length < 2 or warmup_steps < 0:
+        raise ValueError("Frozen rollout collection needs demonstration steps, episode_length >= 2, and nonnegative warmup_steps")
+
+    task_id = cfg.sim.eval_tasks[0]
+    suite = benchmark.get_benchmark_dict()[cfg.sim.task_set]()
+    task = suite.get_task(task_id)
+    init_states = suite.get_task_init_states(task_id)
+    validation_count = cfg.sim.eval_episodes
+    if not 0 < validation_count < len(init_states):
+        raise ValueError("sim.eval_episodes must leave at least one bundled reset for both validation and training")
+    task_file = Path(get_libero_path('bddl_files')) / task.problem_folder / task.bddl_file
+
+    def collect_episode(env, init_id, limit, repeat=0):
+        seed = cfg.sim.seed + 10000 * task_id + init_id + 1000000 * repeat
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        env.seed(seed)
+        env.reset()
+        observation = env.set_init_state(init_states[init_id])
+        for _ in range(warmup_steps):
+            observation, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
+        planner.reset()
+
+        actions, rewards, dones, poses = [], [], [], []
+        for _ in range(limit):
+            pose = pose_from_observation(observation)
+            pose_tensor = torch.as_tensor(pose, device=cfg.device).unsqueeze(0)
+            sequence, _ = planner.plan({'pose': planner.encode_pose(pose_tensor)})
+            action = planner.decode_action(sequence[0]).cpu().numpy()
+            observation, reward, done, _ = env.step(action.tolist())
+            finished = bool(done or env.check_success())
+            actions.append(action)
+            rewards.append(reward)
+            dones.append(finished)
+            poses.append(pose)
+            if finished:
+                break
+        return (None, *(torch.as_tensor(np.asarray(values), dtype=torch.float32)
+                        for values in (actions, rewards, dones, poses)))
+
+    training, training_ids = [], []
+    validation_ids = list(range(validation_count))
+    remaining = train_steps
+    print(f"[info] Collecting {validation_count} fixed validation rollouts and {train_steps} training steps for Task {task_id}",
+          flush=True)
+    with closing(DenseRewardEnv(bddl_file_name=str(task_file), use_camera_obs=False)) as env:
+        validation = [collect_episode(env, init_id, cfg.sim.episode_length) for init_id in validation_ids]
+        train_reset_count = len(init_states) - validation_count
+        while remaining:
+            repeat, offset = divmod(len(training), train_reset_count)
+            init_id = validation_count + offset
+            episode = collect_episode(env, init_id, min(remaining, cfg.sim.episode_length), repeat)
+            training.append(episode)
+            training_ids.append(init_id)
+            remaining -= len(episode[1])
+            print(f"[info] Frozen Task {task_id} rollouts: {train_steps - remaining}/{train_steps} steps", flush=True)
+
+    return training, validation, {
+        'task_id': task_id,
+        'train_init_state_ids': training_ids,
+        'validation_init_state_ids': validation_ids,
+    }
+
+
 def get_text_tokens(cfg, tokenizer, text_model, goal, model=None):
     """
     Get the text tokens/embeddings for the goal.
