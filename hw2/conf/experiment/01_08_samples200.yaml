@@ -1,0 +1,9 @@
+# @package _global_
+defaults:
+  - 01_02_cem_eval
+  - _self_
+
+experiment:
+  name: q1_samples200
+planner:
+  num_samples: 200

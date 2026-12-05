@@ -1,0 +1,12 @@
+# @package _global_
+defaults:
+  - 00_base
+  - _self_
+
+experiment:
+  name: q1_cem_h${planner.horizon}_n${planner.num_samples}
+  description: Evaluate baseline CEM using a fixed world-model checkpoint.
+world_model:
+  checkpoints:
+    enable: true
+    path: ???
