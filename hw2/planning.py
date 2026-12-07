@@ -524,7 +524,73 @@ class PolicyPlanner(CEMPlanner):
     
     @torch.no_grad()
     def plan(self, initial_state, return_best_sequence=True, text_goal=None):
-        raise NotImplementedError('Policy-guided CEM is not available yet')
+        """
+        Plan action sequences by rolling out the policy model over the horizon.
+        
+        Args:
+            initial_state: Dictionary containing initial state 
+                          - For DreamerV3: {'h', 'z', 'z_probs'}
+                          - For SimpleWorldModel: {'pose'}
+            return_best_sequence: If True, returns the planned sequence (unused here for consistency)
+            
+        Returns:
+            actions: Tensor of shape (horizon, action_dim) with the planned action sequence
+            total_reward: Float value of the sum of predicted rewards
+        """
+        # TODO: Part 2.2 - Implement policy rollout planning
+        ## Roll out the policy over the horizon, predicting actions and accumulating rewards
+        
+        # Initialize the action means and variances using the policy.
+        # To do this we rollout the policy actions into the world model and use these as our initial guess
+        
+        mean, variance = self._initialize_distribution(initial_state, text_goal)
+        
+        best_reward = -torch.inf
+        best_action_sequence = None
+        initial_actions = mean.reshape(1, self.horizon, self.action_dim)
+        if self.binary_gripper:
+            initial_actions = self._bound_actions(initial_actions)
+        initial_return = self._evaluate_sequences(initial_state, initial_actions, text_goal)[0]
+        clipped_count = 0
+
+        for iter in range(self.num_iter):
+
+            dist = torch.distributions.Normal(loc=mean, scale=variance.sqrt())
+
+            # Sample Horizon_length actions for each dimension of the action space
+            action_sequences = dist.sample((self.num_samples,)).unflatten(dim=-1,sizes=(self.horizon, self.action_dim))
+            
+            # We clip the actions to their [-1,1] bound in the original action space, then reencode them to standardized coordinates
+            raw_actions = self.wm.decode_action(action_sequences)
+            clipped_count += ((raw_actions < -1.0) | (raw_actions > 1.0)).sum()
+            raw_actions = raw_actions.clamp(-1.0, 1.0)
+            if self.binary_gripper:
+                raw_actions[..., -1] = torch.where(raw_actions[..., -1] >= 0, 1.0, -1.0)
+            action_sequences = self.wm.encode_action(raw_actions)
+
+            # Evaluate all those trajectories with our world model using the initial pose as start
+            rewards = self._evaluate_sequences(initial_state, action_sequences, text_goal)
+
+            topk_values, topk_indices = rewards.topk(k=self.num_elites) # return shape (k,)
+
+            # Fitting a gaussian by MLE gives closed loop formula as
+            # sample mean and covariance (biased). We will use these to sample from new distrib. 
+            topk_act_seq = action_sequences[topk_indices].flatten(start_dim=1)
+            mean = topk_act_seq.mean(dim=0)
+            variance = topk_act_seq.var(dim=0, correction=0).clamp_min(1e-4)
+            # Keeps track of the best reward and action sequence through all iteration
+            if topk_values[0] > best_reward:
+                best_reward = topk_values[0]
+                best_actions = action_sequences[topk_indices[0]]
+        
+        self.last_plan_metrics = {
+            'num_samples': self.num_samples, 'num_iterations': self.num_iter,
+            'candidates_evaluated': self.num_samples * self.num_iter + 1,
+            'initial_predicted_return': float(initial_return),
+            'final_predicted_return': float(best_reward),
+            'clipping_fraction': float(clipped_count) / (self.num_samples * self.num_iter * self.distrib_dim),
+        }
+        return best_actions,best_reward
     
     def forward(self, observations=None, prev_actions=None, prev_state=None,
                 mask_=True, pose=None, last_action=None,

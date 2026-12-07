@@ -1,0 +1,16 @@
+# @package _global_
+defaults:
+  - 01_02_cem_eval
+  - _self_
+
+experiment:
+  name: q2_policy_cem
+  description: Evaluate policy-guided CEM with 50 candidates and fixed checkpoints.
+use_policy:
+  enable: true
+  checkpoints:
+    enable: true
+    path: ???
+planner:
+  num_samples: 50
+  num_elites: 5

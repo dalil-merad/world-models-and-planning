@@ -1,0 +1,11 @@
+# @package _global_
+defaults:
+  - 02_04_policy_cem
+  - _self_
+
+experiment:
+  name: q2_policy_cem100
+  description: Policy-guided CEM at the baseline's 100-candidate budget.
+planner:
+  num_samples: 100
+  num_elites: 10

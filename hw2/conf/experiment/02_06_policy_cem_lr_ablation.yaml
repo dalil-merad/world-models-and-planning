@@ -1,0 +1,8 @@
+# @package _global_
+defaults:
+  - 02_04_policy_cem
+  - _self_
+
+experiment:
+  name: q2_policy_cem_lr_ablation
+  description: Evaluate the policy trained with the alternative learning rate.
