@@ -308,7 +308,7 @@ def eval_libero(model, device, cfg, iter_=0, log_dir="./",
     trajectory_data = []
     # retrieve a specific task
     tasks = cfg.sim.eval_tasks
-    warmup_steps = 0
+    warmup_steps = getattr(cfg.sim, 'warmup_steps', 0)
     if warmup_steps < 0:
         raise ValueError('sim.warmup_steps must be nonnegative')
     for task_run, task_id in enumerate(tasks):
