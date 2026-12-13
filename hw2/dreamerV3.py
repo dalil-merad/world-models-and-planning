@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions import OneHotCategorical, Independent
+from torch.distributions import OneHotCategorical, Independent, Categorical, kl_divergence
 import numpy as np
 
 def symlog(x):
@@ -141,13 +141,226 @@ class DreamerV3(GRPBase):
                  stoch_dim=32, 
                  discrete_dim=32, 
                  deter_dim=512, 
-                 hidden_dim=512, cfg=None):
+                 hidden_dim=512, cfg=None, obs_embedding_dim=256):
         # TODO: Part 3.1 - Initialize DreamerV3 architecture
         ## Define encoder, RSSM components (GRU, prior/posterior nets), and decoder heads
-        pass
+        super().__init__(cfg)
+
+        self.cfg = cfg
+        self.action_dim = action_dim
+        self.stoch_dim = stoch_dim
+        self.discrete_dim = discrete_dim
+        self.deter_dim = deter_dim
+        self.hidden_dim = hidden_dim
+        self.obs_embedding_dim = obs_embedding_dim
+        self.obs_shape = tuple(obs_shape)
+        self.legacy_image_range = getattr(cfg.world_model, 'legacy_image_range', False)
+
+        latent_dim = stoch_dim * discrete_dim
+        state_dim = deter_dim + latent_dim
+        reward_input_dim = state_dim
+
+        if cfg.world_model.use_text_goal:
+            from transformers import T5Tokenizer, T5EncoderModel
+            self.tokenizer = T5Tokenizer.from_pretrained('t5-small')
+            self.text_model = T5EncoderModel.from_pretrained('t5-small').to(cfg.device)
+            self._text_goal_cache = {}
+            self._text_goal_cache_placement = None
+            self.text_model.register_load_state_dict_post_hook(self._clear_text_goal_cache)
+            self.goal_dim = 32 
+            self.goal_proj = nn.Sequential(
+                nn.Linear(self.text_model.config.d_model, self.goal_dim),
+                nn.LayerNorm(self.goal_dim),
+                nn.SiLU()
+                ) # Will project text to smaller input dims for reward head
+            reward_input_dim += self.goal_dim
+
+        # Input components
+        channels, height, width = obs_shape
+        image_channels = (channels, 32, 64, 128, 256)
+        image_sizes = [(height, width)]
+        encoder_layers = []
+        for in_channels, out_channels in zip(image_channels, image_channels[1:]):
+            encoder_layers.extend([
+                nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=2, padding=1),
+                nn.GroupNorm(8, out_channels),
+                nn.SiLU(),
+            ])
+            height, width = (height + 1) // 2, (width + 1) // 2
+            image_sizes.append((height, width))
+        seed_shape = (image_channels[-1], height, width)
+        seed_dim = image_channels[-1] * height * width
+        self.img_encoder = nn.Sequential(
+            *encoder_layers,
+            nn.Flatten(start_dim=1),
+            nn.Linear(seed_dim, obs_embedding_dim),
+        )
+
+        # RSSM components
+        self.gru = torch.nn.GRUCell(
+            input_size= latent_dim + action_dim, # z is one-hot encoded flattened 
+            hidden_size=deter_dim,
+            device=cfg.device
+        )
+        self.prior_net = nn.Sequential(
+            nn.Linear(deter_dim, hidden_dim),
+            nn.RMSNorm(hidden_dim, eps=1e-4),
+            nn.SiLU(),            
+            nn.Linear(hidden_dim, latent_dim)
+        )
+        self.posterior_net = nn.Sequential(
+            nn.Linear(deter_dim + obs_embedding_dim, hidden_dim),
+            nn.RMSNorm(hidden_dim, eps=1e-4),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, latent_dim)
+        )
+
+        # Output heads
+        decoder_input_dim = deter_dim + stoch_dim * discrete_dim
+        decoder_layers = [nn.Linear(decoder_input_dim, seed_dim), nn.Unflatten(-1, seed_shape), nn.SiLU()]
+        for stage in range(len(image_channels) - 1, 0, -1):
+            out_channels = image_channels[stage - 1]
+            # Stride 2 needs one extra output pixel along each even-sized axis.
+            output_padding = tuple(1 - size % 2 for size in image_sizes[stage - 1])
+            decoder_layers.append(nn.ConvTranspose2d(
+                image_channels[stage], out_channels, kernel_size=3, stride=2,
+                padding=1, output_padding=output_padding,
+            ))
+            if stage > 1:
+                decoder_layers.extend([nn.GroupNorm(8, out_channels), nn.SiLU()])
+        output_activation = nn.Tanh() if self.legacy_image_range else nn.Sigmoid()
+        self.img_decoder = nn.Sequential(*decoder_layers, output_activation)
+        
+        # Declare symexp bins for reward prediction and register as a buffer so they get transfered to GPU
+        # The reward head doesnt predict a scalar reward, but rather a probability distribution over num_bins.
+        # the target rewards are 2-hot encoded into num_bins and we use cross_entropy to make the distrivutions match
+        # in this case cross-entropy gives the same gradients as kl-div but easier to compute. 
+        # The bins are equally spaced in symlog space but not in real rewards space. Lets the model see similar 
+        # scale gradients no matter the scale of the reward it predicts
+        num_bins = 255
+        reward_bins = self.symexp(torch.linspace(-2, 2, num_bins)) 
+        self.register_buffer("reward_bins", reward_bins)
+        self.reward_head =  nn.Sequential(
+                            nn.Linear(reward_input_dim, hidden_dim),
+                            nn.RMSNorm(hidden_dim, eps=1e-4),
+                            nn.SiLU(),
+                            nn.Linear(hidden_dim, num_bins) # 255 bins for the two-hot reward
+                            )
+        self.continue_head = nn.Sequential(
+                            nn.Linear(state_dim, hidden_dim),
+                            nn.RMSNorm(hidden_dim, eps=1e-4),
+                            nn.SiLU(),
+                            nn.Linear(hidden_dim, 1) 
+                            )
+        
+        self.reward_loss = nn.CrossEntropyLoss()
+        self.continue_loss = nn.BCEWithLogitsLoss()
+
+        self.pred_coeff, self.dyn_coeff, self.rep_coeff = cfg.loss_coeffs.values()
+
+    def _clear_text_goal_cache(self, _module, _incompatible_keys):
+        self._text_goal_cache.clear()
+
+    def encode_text_goal(self, goal, tokenizer=None, text_model=None, reduction=None):
+        """Reuse pooled T5 embeddings before applying the trainable goal projection."""
+        goals = [goal] if isinstance(goal, str) else goal
+        if (
+            not self.cfg.world_model.use_text_goal
+            or not self.cfg.dataset.encode_with_t5
+            or tokenizer is not self.tokenizer
+            or text_model is not self.text_model
+            or text_model.training
+            or torch.is_autocast_enabled(text_model.device.type)
+            or not isinstance(goals, (list, tuple))
+            or not goals
+            or not all(isinstance(text, str) for text in goals)
+        ):
+            return super().encode_text_goal(goal, tokenizer, text_model, reduction)
+
+        placement = (text_model.device, text_model.dtype)
+        cache = self._text_goal_cache
+        if placement != self._text_goal_cache_placement:
+            cache.clear()
+            self._text_goal_cache_placement = placement
+
+        missing = [text for text in dict.fromkeys(goals) if text not in cache]
+        if missing:
+            embeddings = super().encode_text_goal(missing, tokenizer, text_model, reduction)
+            cache.update(zip(missing, embeddings.unbind()))
+        return torch.stack([cache[text] for text in goals])
 
     # ... [Helper methods same as before] ...
+    def normalize_state(self, image):
+        if self.legacy_image_range:
+            return super().normalize_state(image)
+        return image / 255.0
 
+    def preprocess_image_batch(self, images):
+        """Convert raw (..., H, W, C) pixels to normalized (..., C, H, W) images."""
+        batch_shape = images.shape[:-3]
+        images = images.movedim(-1, -3).float()
+        if images.shape[-3] != self.obs_shape[0]:
+            raise ValueError(f"Expected {self.obs_shape[0]} image channels, got {images.shape[-3]}")
+        if images.shape[-2:] != self.obs_shape[-2:]:
+            frames = images.reshape(-1, *images.shape[-3:])
+            frames = F.interpolate(frames, size=self.obs_shape[-2:], mode='bilinear', align_corners=False)
+            images = frames.reshape(*batch_shape, *self.obs_shape)
+        return self.normalize_state(images)
+    
+    def encode_images(self, images):
+        """Encode normalized (..., C, H, W) frames into (..., obs_embedding_dim)."""
+        if images.shape[-3:] != self.obs_shape:
+            raise ValueError(f"Expected trailing image shape {self.obs_shape}, got {tuple(images.shape[-3:])}")
+        frames = images.reshape(-1, *self.obs_shape)
+        embeddings = self.img_encoder(frames)
+        return embeddings.reshape(*images.shape[:-3], self.obs_embedding_dim)
+
+    def decode_images(self, features):
+        """Decode concatenated (..., h_dim + z_dim) features into (..., C, H, W)."""
+        frames = self.img_decoder(features.reshape(-1, features.shape[-1]))
+        return frames.reshape(*features.shape[:-1], *self.obs_shape)
+
+    def symlog(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.sign(x) * torch.log1p(torch.abs(x))
+
+    def symexp(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.sign(x) * torch.expm1(torch.abs(x))
+
+    def two_hot(self, rewards: torch.Tensor, bins: torch.Tensor) -> torch.Tensor:
+        """" 
+        Returns a two hot encoded tensor 
+        Args:
+            rewards: shape (B,1)
+            bins: shape (num_bins,)
+        Returns:
+            two_hot: a tensor conataining the weights of the 2 bins that represent each rewards. Shape (B,1,num_bins)
+        """
+        # Assumes the rewards are in symexp space, same as the bins.
+        rewards = rewards.clamp(min=self.reward_bins[0], max=self.reward_bins[-1])
+        
+        # Find the surrounding bins
+        upper = torch.searchsorted(bins, rewards.contiguous())
+        upper = upper.clamp(1, len(bins) - 1)
+        lower = upper - 1
+
+        lower_value = bins[lower]
+        upper_value = bins[upper]
+
+        # Linear interpolation
+        upper_weight = (rewards - lower_value) / (upper_value - lower_value)
+        lower_weight = 1.0 - upper_weight
+
+        two_hot = ( F.one_hot(lower, len(bins)) * lower_weight.unsqueeze(-1)
+        + F.one_hot(upper, len(bins)) * upper_weight.unsqueeze(-1)
+        )
+
+        return two_hot
+
+    def decode_reward(self, logits: torch.Tensor) -> torch.Tensor:
+        # Convert reward logits to probabilities and take expected value over the symexp bins
+        probs = F.softmax(logits, dim=-1)
+        return torch.sum(probs * self.reward_bins, dim=-1) # Shape (B,)
+    
     def get_initial_state(self, batch_size, device):
         return {
             'h': torch.zeros(batch_size, self.deter_dim, device=device),
@@ -158,54 +371,130 @@ class DreamerV3(GRPBase):
     def sample_stochastic(self, logits, training=True):
         # TODO: Part 3.1 - Implement stochastic sampling
         ## Sample from discrete categorical distribution using logits
-        pass
+        
+        probs = F.softmax(logits,dim=-1)
+        # Unimix: Mixing a uniform ditribution to the probs 
+        num_classes = self.discrete_dim
+        uniform = torch.ones_like(probs) / num_classes
+        unimix=0.01 # As per Dreamer Paper
+        probs = (1.0 - unimix) * probs + unimix * uniform
 
-    def rssm_step(self, prev_state, action, embed=None):
+        # Probabilities come from softmax and unimix. Check losses at epoch boundaries.
+        dist = torch.distributions.Categorical(probs=probs, validate_args=False)
+
+        indices = dist.sample()
+
+        z = F.one_hot(indices, num_classes=num_classes).float()
+
+        if training:
+            # Straight-through gradient estimator is a trick to allow to pass gradients through the non-differentiable
+            # categorical sampling 
+            z = z + (probs - probs.detach())
+
+        return z.flatten(start_dim=-2) # Leave batch intact and flatten rest
+
+    def rssm_step(self, prev_state, action, embed=None): # embed is image embedding use posterior when we have it
+        """
+        Step the RSSM
+        
+        Args:
+            prev_state: Dictionnary 
+            action: Action tensor of shape (B,Padded_seq_len, action_dim)
+            embed: image embeddings if present we sample from posterior
+        """
         # TODO: Part 3.1 - Implement RSSM step
         ## Update deterministic state (h) with GRU, compute prior and posterior distributions
-        pass
+
+        # Concat previous latent sample and previous action  
+
+        z_t_1 = prev_state['z']
+        h_t_1 = prev_state['h']      
+        gru_input = torch.cat((z_t_1, action),dim=-1)
+        h_t = self.gru(gru_input, h_t_1)
+
+        prior_logits = self.prior_net(h_t).reshape(-1, self.stoch_dim, self.discrete_dim)
+
+        posterior_logits = None
+        if embed is not None:
+                posterior_input = torch.cat((h_t, embed), dim=-1)
+                posterior_logits = self.posterior_net(posterior_input).reshape(-1, self.stoch_dim, self.discrete_dim)
+
+        z_logits = prior_logits if embed is None else posterior_logits
+
+        z = self.sample_stochastic(z_logits)
+
+        return {'h':h_t, 'z':z, 'z_probs':F.softmax(z_logits,dim=-1), 'prior_logits':prior_logits, 'posterior_logits': posterior_logits}
 
     def forward(self, observations, prev_actions=None, prev_state=None,
                 mask_=True, pose=None, last_action=None,
                 text_goal=None, goal_image=None):
         # TODO: Part 3.2 - Implement DreamerV3 forward pass
         ## Encode images, unroll RSSM, and compute reconstructions and heads
-        pass
+
+        obs_embeddings = self.encode_images(observations)
+
+        state = self.rssm_step(prev_state, prev_actions, embed=obs_embeddings)
+
+        features = torch.cat((state['h'], state['z']),dim=-1)
+
+        reconstructions = self.decode_images(features)
+        if self.cfg.world_model.use_text_goal and text_goal is not None:
+            goal_cond_state = torch.cat((features,text_goal),dim=-1)
+            rewards = self.reward_head(goal_cond_state)
+        else:
+            rewards = self.reward_head(features)
+        continues = self.continue_head(features)
+
+        return {'reconstructions':reconstructions, 
+                'rewards': rewards,
+                'continues': continues,
+                'priors_logits': state['prior_logits'], 
+                'posts_logits': state['posterior_logits'],
+                'state': state,
+                }
+
+    def observe_trajectory(self, images, actions, mask, text_goals=None):
+        """Observe pre-action frames and predict the outcomes of their recorded actions."""
+        embeddings = self.encode_images(images)
+        batch, steps = actions.shape[:2]
+        state = self.get_initial_state(batch, actions.device)
+        previous_action = torch.zeros_like(actions[:, 0])
+        states = []
+        for t in range(steps):
+            state = self.rssm_step(state, previous_action, embeddings[:, t])
+            states.append(state)
+            previous_action = actions[:, t]
+
+        h = torch.stack([s['h'] for s in states], dim=1)
+        z = torch.stack([s['z'] for s in states], dim=1)
+        features = torch.cat((h, z), dim=-1)
+
+        # Reward[t] and done[t] describe the arrival after action[t].
+        # Each episode's final action has no recorded arrival image.
+        last = mask & ~F.pad(mask[:, 1:], (0, 1), value=False)
+        final_state = self.rssm_step({'h': h[last], 'z': z[last]}, actions[last])
+        arrivals = F.pad(features[:, 1:], (0, 0, 0, 1))
+        arrivals[last] = torch.cat((final_state['h'], final_state['z']), dim=-1)
+
+        reward_features = arrivals
+        if self.cfg.world_model.use_text_goal:
+            goal = self.encode_text_goal(text_goals, self.tokenizer, self.text_model)
+            goal = self.goal_proj(goal)[:, None, :].expand(-1, steps, -1)
+            reward_features = torch.cat((arrivals, goal), dim=-1)
+
+        return {
+            'reconstructions': self.decode_images(features),
+            'rewards': self.reward_head(reward_features),
+            'continues': self.continue_head(arrivals),
+            'priors_logits': torch.stack([s['prior_logits'] for s in states], dim=1),
+            'posts_logits': torch.stack([s['posterior_logits'] for s in states], dim=1),
+        }
 
     # [Imagine method remains mostly the same, ensuring valid input shapes for heads]
     def preprocess_state(self, image):
-        """Preprocess observation image"""
-        img = self.resize_image(image)
-        img = self.normalize_state(img)
-        ## Change numpy array from channel-last to channel-first
-        img = np.transpose(img, (2, 0, 1))  # (H, W, C) -> (C, H, W)
-        # img = img.permute(2, 0, 1)  # (H, W, C) -> (C, H, W)
-        return img
+        """Preprocess one observation image for the simulator."""
+        image = torch.from_numpy(np.array(image, dtype=np.float32))
+        return self.preprocess_image_batch(image).numpy()
     
-    def compute_loss(self, output, images, rewards, dones, device):
-        """
-        Compute the total loss for DreamerV3 model training.
-        
-        Args:
-            output: Dictionary containing model outputs (reconstructions, rewards, continues, priors_logits, posts_logits)
-            images: Ground truth images tensor
-            rewards: Ground truth rewards tensor
-            dones: Ground truth done flags tensor
-            device: Device to perform computations on
-            pred_coeff: Coefficient for prediction losses (reconstruction + reward + continue)
-            dyn_coeff: Coefficient for dynamics loss
-            rep_coeff: Coefficient for representation loss
-        
-        Returns:
-            Dictionary containing:
-                - total_loss: Combined weighted loss
-                - recon_loss: Reconstruction loss
-                - reward_loss: Reward prediction loss
-                - continue_loss: Continue prediction loss
-                - dyn_loss: Dynamics loss (KL divergence)
-                - rep_loss: Representation loss (KL divergence)
-        """
-        # TODO: Part 3.2 - Implement DreamerV3 loss computation
-        ## Compute reconstruction, reward, KL divergence losses and combine them
-        pass
-
+    def compute_loss(self, output, images, rewards, dones, device, mask=None):
+        raise NotImplementedError('Dreamer sequence losses are not available yet')
