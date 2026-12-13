@@ -1,0 +1,20 @@
+# @package _global_
+defaults:
+  - 00_base
+  - _self_
+
+experiment:
+  name: q3_dreamer_cem
+  description: Train the image world model and evaluate plain CEM.
+world_model:
+  type: dreamer
+  use_text_goal: true
+  train_model: true
+  num_epochs: 100
+dataset:
+  to_name: ${hydra:runtime.cwd}/data/hw2/libero_spatial_dense_task1
+  encode_with_t5: true
+batch_size: 32
+sim:
+  eval_tasks: [1]
+  video_interval: milestones

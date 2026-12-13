@@ -102,6 +102,23 @@ class ModelTrainingWrapper:
         """Apply the offline demonstration image convention used for training."""
         return self.model.preprocess_image_batch(images).flip((-1,))
 
+    def save_reconstructions(self, images, reconstructions, mask, epoch):
+        from PIL import Image
+
+        lengths = mask.sum(dim=1)
+        rows = torch.nonzero(lengths, as_tuple=True)[0][:2]
+        if rows.numel() == 0:
+            return False
+        steps = (lengths[rows] - 1) // 2
+        pairs = torch.cat((images[rows, steps], reconstructions[rows, steps]), dim=-1)
+        if self.model.legacy_image_range:
+            pairs = (pairs + 1.0) / 2.0
+        grid = torch.cat(list(pairs), dim=-2).permute(1, 2, 0)
+        pixels = grid.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+        directory = Path('reconstructions')
+        directory.mkdir(exist_ok=True)
+        Image.fromarray(pixels).save(directory / f'epoch_{epoch:04d}.png')
+        return True
 
     def forward_pass(self, images, poses, actions, mask, text_goals=None):
         """
@@ -122,25 +139,49 @@ class ModelTrainingWrapper:
             return self.model(poses, actions)
     
     def compute_loss(self, output, images, rewards, dones, poses, actions, mask ):
-        pred_pose, pred_reward = output
-        ## Shift the poses and rewards by 1 and use as targets
+        """
+        Compute loss in a way that works for both model types.
         
-        # This mask gives true if the current and next transitions are true/valid
-        # shape is (B, Padded_len - 1) 
-        valid_mask  = mask[:, :-1] & mask[:, 1:] 
+        Args:
+            output: Output from forward_pass
+            images: Image tensor
+            rewards: Reward tensor
+            dones: Done tensor
+            poses: Pose tensor (used for SimpleWorldModel)
+            actions: Action tensor (used for SimpleWorldModel)
+            pred_coeff, dyn_coeff, rep_coeff: Loss coefficients (used for DreamerV3)
+            
+        Returns:
+            losses: Dictionary with loss information
+        """
+        if self.model_type == 'dreamer':
+            # Use DreamerV3 loss computation
+            return self.model.compute_loss(
+                output, images, rewards, dones, self.device, mask=mask
+            )
+        
+        elif self.model_type == 'simple':
+            # TODO: Part 1.2 - Implement SimpleWorldModel training loss
+            ## Compute MSE loss between predicted and target poses/rewards
+            pred_pose, pred_reward = output
+            ## Shift the poses and rewards by 1 and use as targets
+            
+            # This mask gives true if the current and next transitions are true/valid
+            # shape is (B, Padded_len - 1) 
+            valid_mask  = mask[:, :-1] & mask[:, 1:] 
 
-        target_poses = poses[:, 1:, :][valid_mask]
-        target_rewards  = rewards[mask][:,None]
+            target_poses = poses[:, 1:, :][valid_mask]
+            target_rewards  = rewards[mask][:,None]
 
-        pred_pose = pred_pose[:,:-1,:][valid_mask]
-        pred_reward = pred_reward[mask]
+            pred_pose = pred_pose[:,:-1,:][valid_mask]
+            pred_reward = pred_reward[mask]
 
-        self.loss_counts = {
-            'pose_loss': int(valid_mask.sum()),
-            'reward_loss': int(mask.sum()),
-            'total_loss': int(valid_mask.sum()),
-        }
-        return self.model.compute_loss(pred_pose, target_poses, pred_reward, target_rewards)
+            self.loss_counts = {
+                'pose_loss': int(valid_mask.sum()),
+                'reward_loss': int(mask.sum()),
+                'total_loss': int(valid_mask.sum()),
+            }
+            return self.model.compute_loss(pred_pose, target_poses, pred_reward, target_rewards)
 
 
 def text_goal_from_source_file(source_file):
@@ -721,6 +762,7 @@ def my_main(cfg: DictConfig):
     if video_interval == 'milestones':
         video_milestones = (0, (cfg.world_model.num_epochs - 1) // 2)
         video_interval = 0
+    reconstruction_interval = getattr(cfg.world_model, 'reconstruction_interval', 0)
     is_simple_model = model_type.lower() == 'simple'
     for run_epoch in range(cfg.world_model.num_epochs):
         epoch = completed_epochs + run_epoch
@@ -801,10 +843,14 @@ def my_main(cfg: DictConfig):
         metrics['world_model/learning_rate'] = scheduler.get_last_lr()[0]
         final_epoch = run_epoch == cfg.world_model.num_epochs - 1
         validate = run_epoch % cfg.eval_interval == 0 or (freeze_rollout_mix and final_epoch)
-        if validate:
+        save_preview = (model_type.lower() == 'dreamer' and reconstruction_interval > 0
+                        and (run_epoch % reconstruction_interval == 0 or final_epoch))
+        if validate or save_preview:
             model.eval()
             with torch.no_grad():
                 for prefix, loader in validation_loaders.items():
+                    if not validate and (prefix != 'val' or not save_preview):
+                        continue
                     val_sums, val_counts = {}, {}
                     for batch in loader:
                         images, actions, rewards, dones, poses, mask = batch[:6]
@@ -816,6 +862,13 @@ def my_main(cfg: DictConfig):
                         )
                         poses, actions = model.encode_pose(poses), model.encode_action(actions)
                         output = model_wrapper.forward_pass(images, poses, actions, mask, batch[6] if len(batch) > 6 else None)
+                        if prefix == 'val' and save_preview:
+                            if model_wrapper.save_reconstructions(images, output['reconstructions'], mask, epoch + 1):
+                                save_preview = False
+                        if not validate:
+                            if not save_preview:
+                                break
+                            continue
                         losses = model_wrapper.compute_loss(output, images, rewards, dones, poses, actions, mask)
                         if not isinstance(losses, dict):
                             losses = {'total_loss': losses}

@@ -497,4 +497,108 @@ class DreamerV3(GRPBase):
         return self.preprocess_image_batch(image).numpy()
     
     def compute_loss(self, output, images, rewards, dones, device, mask=None):
-        raise NotImplementedError('Dreamer sequence losses are not available yet')
+        """
+        Compute the total loss for DreamerV3 model training.
+        
+        Args:
+            output: Dictionary containing model outputs (reconstructions, rewards, continues, priors_logits, posts_logits)
+            images: Ground truth images tensor
+            rewards: Ground truth rewards tensor
+            dones: Ground truth done flags tensor
+            device: Device to perform computations on
+            pred_coeff: Coefficient for prediction losses (reconstruction + reward + continue)
+            dyn_coeff: Coefficient for dynamics loss
+            rep_coeff: Coefficient for representation loss
+        
+        Returns:
+            Dictionary containing:
+                - total_loss: Combined weighted loss
+                - recon_loss: Reconstruction loss
+                - reward_loss: Reward prediction loss
+                - continue_loss: Continue prediction loss
+                - dyn_loss: Dynamics loss (KL divergence)
+                - rep_loss: Representation loss (KL divergence)
+        """
+        # TODO: Part 3.2 - Implement DreamerV3 loss computation
+        ## Compute reconstruction, reward, KL divergence losses and combine them
+
+        if mask is None:
+            mask = torch.ones_like(output['rewards'][..., 0], dtype=torch.bool)
+        reconstructions = output['reconstructions'][mask]
+        predicted_rewards = output['rewards'][mask]
+        continues = output['continues'][mask].reshape(-1)
+        prior_logits = output['priors_logits'][mask]
+        posterior_logits = output['posts_logits'][mask]
+
+        #################################
+        ## KL-LOSSES
+        #################################
+
+        probs_prior = F.softmax(prior_logits,dim=-1)
+        probs_posterior = F.softmax(posterior_logits,dim=-1)
+
+        # Unimix for the logits before KL since we sample from unimixed distributions during training/planning
+        num_classes = self.discrete_dim
+        uniform = torch.ones_like(probs_prior) / num_classes
+        unimix=0.01 # As per Dreamer Paper
+        
+        probs_prior = (1.0 - unimix) * probs_prior + unimix * uniform
+        probs_posterior = (1.0 - unimix) * probs_posterior + unimix * uniform
+
+        prior_dist = Categorical(probs=probs_prior, validate_args=False)
+        posterior_dist = Categorical(probs=probs_posterior, validate_args=False)
+
+        # detached to stop gradients
+        prior_dist_detached = Categorical(probs=probs_prior.detach(), validate_args=False)
+        posterior_dist_detached = Categorical(probs=probs_posterior.detach(), validate_args=False)
+
+        # Dynamics loss: train the prior to resemble the posterior
+        dyn_loss = kl_divergence(posterior_dist_detached,prior_dist) # Shape (B, stoch_dim)
+
+        # Representation loss: train the posterior to make better/easier representations for the prior
+        rep_loss = kl_divergence(posterior_dist, prior_dist_detached) # Shape (B, stoch_dim)
+
+        # Sum across all the latent variable
+        dyn_loss = dyn_loss.sum(dim=-1) # Shape (B,)
+        rep_loss = rep_loss.sum(dim=-1) # Shape (B,)
+
+        # Apply free bits
+        free_nats = 1.0
+        dyn_loss = dyn_loss.clamp_min(free_nats).mean()
+        rep_loss = rep_loss.clamp_min(free_nats).mean()
+
+        ##################################
+        ## RECONSTRUCTION LOSS
+        ##################################
+
+        # Squared error, then sum over channels -> Height -> Width (..., C, H, W)
+        per_frame = (reconstructions - images[mask]).square().sum(dim=(-3, -2, -1))
+        recon_loss = per_frame.mean()
+
+        ##################################
+        ## REWARD LOSS
+        ##################################
+
+        target_rewards_dist = self.two_hot(rewards[mask].reshape(-1), self.reward_bins)
+
+        # Reward head gives logits
+        reward_loss = self.reward_loss(predicted_rewards, target_rewards_dist)
+
+        ##################################
+        ## CONTINUE LOSS
+        ##################################
+
+        target_continues = 1.0 - dones[mask].float().reshape(-1)
+        continue_loss = self.continue_loss(continues, target_continues)
+
+        #################################
+        total_loss = (self.pred_coeff * recon_loss) + (self.pred_coeff * reward_loss) + (self.pred_coeff * continue_loss) + (self.dyn_coeff * dyn_loss) + (self.rep_coeff * rep_loss)
+
+        return {
+            'total_loss': total_loss,
+            'recon_loss': recon_loss,
+            'reward_loss': reward_loss,
+            'continue_loss': continue_loss,
+            'dyn_loss': dyn_loss,
+            'rep_loss': rep_loss,
+        }
