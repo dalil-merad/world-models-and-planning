@@ -2,6 +2,7 @@ import sys
 import hashlib
 import json
 import math
+import signal
 from operator import attrgetter
 from pathlib import Path
 
@@ -52,6 +53,67 @@ def log_metrics(metrics, wandb):
         handle.write(json.dumps(metrics) + '\n')
     if wandb is not None:
         wandb.log(metrics)
+
+
+class TrainingCheckpoint:
+    """Save completed model updates atomically, including when Ctrl-C is enabled."""
+
+    def __init__(self, model, optimizer, scheduler, completed_epochs, enabled=False):
+        self.model = model
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.completed_epochs = completed_epochs
+        self.enabled = enabled
+        self.updating = False
+        self.stop_requested = False
+
+    def __enter__(self):
+        if self.enabled:
+            self.previous_handler = signal.signal(signal.SIGINT, self._interrupt)
+        return self
+
+    def _interrupt(self, _signum, _frame):
+        self.stop_requested = True
+        if not self.updating:
+            raise KeyboardInterrupt
+
+    def step(self):
+        # Keep model, optimizer, scheduler, and epoch count consistent on interruption.
+        self.updating = True
+        try:
+            self.optimizer.step()
+            self.scheduler.step()
+            self.completed_epochs += 1
+        finally:
+            self.updating = False
+        if self.stop_requested:
+            raise KeyboardInterrupt
+
+    def save(self):
+        temporary_path = Path('training_state.pth.tmp')
+        try:
+            torch.save({
+                'model': self.model.state_dict(),
+                'optimizer': self.optimizer.state_dict(),
+                'scheduler': self.scheduler.state_dict(),
+                'completed_epochs': self.completed_epochs,
+            }, temporary_path)
+            os.replace(temporary_path, 'training_state.pth')
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def __exit__(self, exc_type, _exc_value, _traceback):
+        try:
+            if self.enabled and exc_type is KeyboardInterrupt:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                print('[info] Ctrl-C received. Saving training state...', flush=True)
+                self.save()
+                print(f'[info] Saved {Path("training_state.pth").resolve()} '
+                      f'after {self.completed_epochs} completed epochs.', flush=True)
+                raise SystemExit(130)
+        finally:
+            if self.enabled:
+                signal.signal(signal.SIGINT, self.previous_handler)
 
 
 def checkpoint_id(path):
@@ -457,6 +519,16 @@ def my_main(cfg: DictConfig):
     # Initialize the model using factory
     img_shape = [3, 64, 64]
     model = create_model(model_type, img_shape, action_dim=7, device=device, cfg=cfg)
+    resume_cfg = getattr(cfg, 'resume_training', None)
+    resume_path = getattr(resume_cfg, 'path', '')
+    training_state = None
+    if resume_path:
+        if not cfg.world_model.train_model or cfg.world_model.num_epochs <= 0:
+            raise ValueError("resume_training.path requires world-model training with a positive epoch count.")
+        if cfg.world_model.checkpoints.enable:
+            raise ValueError("Set only one of resume_training.path and world_model.checkpoints.enable.")
+        training_state = torch.load(resume_path, map_location='cpu', weights_only=True)
+        model.load_state_dict(training_state.pop('model'))
     if cfg.world_model.checkpoints.enable:
         model.load_state_dict(torch.load(
             cfg.world_model.checkpoints.path, map_location=device,
@@ -539,6 +611,8 @@ def my_main(cfg: DictConfig):
         )
 
     loaded_checkpoints = {}
+    if resume_path:
+        loaded_checkpoints['training_state'] = checkpoint_id(resume_path)
     if cfg.world_model.checkpoints.enable:
         loaded_checkpoints['world_model'] = checkpoint_id(cfg.world_model.checkpoints.path)
     if cfg.use_policy.enable and cfg.use_policy.checkpoints.enable:
@@ -626,6 +700,17 @@ def my_main(cfg: DictConfig):
         total_iters=max(1, cfg.world_model.num_epochs)
     )
     completed_epochs = 0
+    if training_state is not None:
+        optimizer.load_state_dict(training_state['optimizer'])
+        completed_epochs = training_state['completed_epochs']
+        if resume_cfg.continue_learning_schedule:
+            scheduler.load_state_dict(training_state['scheduler'])
+        else:
+            for group, lr in zip(optimizer.param_groups, scheduler.get_last_lr()):
+                group['lr'] = lr
+                group['initial_lr'] = lr
+        del training_state
+
     # We will train in multiple phases. First train the policy with behavior cloning 
     # then freeze the policy once fully trained. Using a fixed/trained policy to initialize CEM 
     # at each evaluation makes changes across epochs easier to attribute to the world model.
@@ -764,167 +849,173 @@ def my_main(cfg: DictConfig):
         video_interval = 0
     reconstruction_interval = getattr(cfg.world_model, 'reconstruction_interval', 0)
     is_simple_model = model_type.lower() == 'simple'
-    for run_epoch in range(cfg.world_model.num_epochs):
-        epoch = completed_epochs + run_epoch
-        model.train()
-        if text_model is not None:
-            text_model.eval()
-        optimizer.zero_grad(set_to_none=True)
-        loss_sums = {}
-        loss_counts = {}
-        dreamer_loss_sums = None
-        loss_weight = 0
-        batch_counter = 0
+    with TrainingCheckpoint(
+        model, optimizer, scheduler, completed_epochs,
+        enabled=getattr(cfg, 'save_on_interrupt', False),
+    ) as checkpoint:
+        for run_epoch in range(cfg.world_model.num_epochs):
+            epoch = completed_epochs + run_epoch
+            model.train()
+            if text_model is not None:
+                text_model.eval()
+            optimizer.zero_grad(set_to_none=True)
+            loss_sums = {}
+            loss_counts = {}
+            dreamer_loss_sums = None
+            loss_weight = 0
+            batch_counter = 0
 
-        for batch in train_loader:
-            images, actions, rewards, dones, poses, mask = batch[:6]
+            for batch in train_loader:
+                images, actions, rewards, dones, poses, mask = batch[:6]
 
-            # Count valid targets while the mask is on the CPU.
-            valid_targets = (mask[:, :-1] & mask[:, 1:]) if is_simple_model else mask
-            batch_weight = int(valid_targets.sum())
-            if batch_weight == 0:
-                continue
+                # Count valid targets while the mask is on the CPU.
+                valid_targets = (mask[:, :-1] & mask[:, 1:]) if is_simple_model else mask
+                batch_weight = int(valid_targets.sum())
+                if batch_weight == 0:
+                    continue
 
-            if images is not None:
-                images = images.to(device, non_blocking=True)
-            actions = actions.to(device, non_blocking=True)
-            rewards = rewards.to(device, non_blocking=True)
-            dones = dones.to(device, non_blocking=True)
-            poses = poses.to(device, non_blocking=True)
-            mask = mask.to(device, non_blocking=True)
+                if images is not None:
+                    images = images.to(device, non_blocking=True)
+                actions = actions.to(device, non_blocking=True)
+                rewards = rewards.to(device, non_blocking=True)
+                dones = dones.to(device, non_blocking=True)
+                poses = poses.to(device, non_blocking=True)
+                mask = mask.to(device, non_blocking=True)
 
-            poses = model.encode_pose(poses)
-            actions = model.encode_action(actions)
-            if images is not None:
-                images = model_wrapper.preprocess_dataset_images(images)
+                poses = model.encode_pose(poses)
+                actions = model.encode_action(actions)
+                if images is not None:
+                    images = model_wrapper.preprocess_dataset_images(images)
 
-            output = model_wrapper.forward_pass(images, poses, actions, mask, batch[6] if len(batch) > 6 else None)
-            losses = model_wrapper.compute_loss(output, images, rewards, dones, poses, actions, mask)
-            if not isinstance(losses, dict):
-                losses = {'total_loss': losses}
-            batch_loss = losses['total_loss']
-            (batch_loss * batch_weight).backward()
-            loss_weight += batch_weight
-            batch_counter += 1
+                output = model_wrapper.forward_pass(images, poses, actions, mask, batch[6] if len(batch) > 6 else None)
+                losses = model_wrapper.compute_loss(output, images, rewards, dones, poses, actions, mask)
+                if not isinstance(losses, dict):
+                    losses = {'total_loss': losses}
+                batch_loss = losses['total_loss']
+                (batch_loss * batch_weight).backward()
+                loss_weight += batch_weight
+                batch_counter += 1
 
-            progress = f'Epoch [{epoch+1}/{completed_epochs + cfg.world_model.num_epochs}], Batch [{batch_counter}/{len(train_loader)}]'
+                progress = f'Epoch [{epoch+1}/{completed_epochs + cfg.world_model.num_epochs}], Batch [{batch_counter}/{len(train_loader)}]'
+                if is_simple_model:
+                    record_metrics(loss_sums, loss_counts, losses, model_wrapper.loss_counts)
+                    progress += f', Loss: {batch_loss.item():.4f}'
+                else:
+                    if dreamer_loss_sums is None:
+                        dreamer_loss_names = tuple(losses)
+                        dreamer_loss_sums = batch_loss.new_zeros(len(dreamer_loss_names), dtype=torch.float64)
+                    values = torch.stack([losses[name].detach() for name in dreamer_loss_names])
+                    dreamer_loss_sums.add_(values, alpha=batch_weight)
+                print(progress)
+
+            if loss_weight == 0:
+                raise ValueError("World-model training epoch has no valid targets")
+            if not is_simple_model:
+                averages = (dreamer_loss_sums / loss_weight).cpu().tolist()
+                if not all(math.isfinite(value) for value in averages):
+                    raise FloatingPointError(f"Non-finite Dreamer training loss at epoch {epoch + 1}")
+            for parameter in model.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.div_(loss_weight)
+            checkpoint.step()
+            optimizer.zero_grad(set_to_none=True)
+
             if is_simple_model:
-                record_metrics(loss_sums, loss_counts, losses, model_wrapper.loss_counts)
-                progress += f', Loss: {batch_loss.item():.4f}'
+                metrics = {f'world_model/{name}': value / loss_counts[name] for name, value in loss_sums.items()}
+                metrics['world_model/pose_count'] = loss_counts['pose_loss']
+                metrics['world_model/reward_count'] = loss_counts['reward_loss']
             else:
-                if dreamer_loss_sums is None:
-                    dreamer_loss_names = tuple(losses)
-                    dreamer_loss_sums = batch_loss.new_zeros(len(dreamer_loss_names), dtype=torch.float64)
-                values = torch.stack([losses[name].detach() for name in dreamer_loss_names])
-                dreamer_loss_sums.add_(values, alpha=batch_weight)
-            print(progress)
-
-        if loss_weight == 0:
-            raise ValueError("World-model training epoch has no valid targets")
-        if not is_simple_model:
-            averages = (dreamer_loss_sums / loss_weight).cpu().tolist()
-            if not all(math.isfinite(value) for value in averages):
-                raise FloatingPointError(f"Non-finite Dreamer training loss at epoch {epoch + 1}")
-        for parameter in model.parameters():
-            if parameter.grad is not None:
-                parameter.grad.div_(loss_weight)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad(set_to_none=True)
-
-        if is_simple_model:
-            metrics = {f'world_model/{name}': value / loss_counts[name] for name, value in loss_sums.items()}
-            metrics['world_model/pose_count'] = loss_counts['pose_loss']
-            metrics['world_model/reward_count'] = loss_counts['reward_loss']
-        else:
-            metrics = {f'world_model/{name}': value for name, value in zip(dreamer_loss_names, averages)}
-        metrics['seed'] = cfg.r_seed
-        metrics['world_model/epoch'] = epoch + 1
-        metrics['world_model/learning_rate'] = scheduler.get_last_lr()[0]
-        final_epoch = run_epoch == cfg.world_model.num_epochs - 1
-        validate = run_epoch % cfg.eval_interval == 0 or (freeze_rollout_mix and final_epoch)
-        save_preview = (model_type.lower() == 'dreamer' and reconstruction_interval > 0
-                        and (run_epoch % reconstruction_interval == 0 or final_epoch))
-        if validate or save_preview:
-            model.eval()
-            with torch.no_grad():
-                for prefix, loader in validation_loaders.items():
-                    if not validate and (prefix != 'val' or not save_preview):
-                        continue
-                    val_sums, val_counts = {}, {}
-                    for batch in loader:
-                        images, actions, rewards, dones, poses, mask = batch[:6]
-                        if images is not None:
-                            images = model_wrapper.preprocess_dataset_images(images.to(device, non_blocking=True))
-                        actions, rewards, dones, poses, mask = (
-                            tensor.to(device, non_blocking=True)
-                            for tensor in (actions, rewards, dones, poses, mask)
-                        )
-                        poses, actions = model.encode_pose(poses), model.encode_action(actions)
-                        output = model_wrapper.forward_pass(images, poses, actions, mask, batch[6] if len(batch) > 6 else None)
-                        if prefix == 'val' and save_preview:
-                            if model_wrapper.save_reconstructions(images, output['reconstructions'], mask, epoch + 1):
-                                save_preview = False
-                        if not validate:
-                            if not save_preview:
-                                break
+                metrics = {f'world_model/{name}': value for name, value in zip(dreamer_loss_names, averages)}
+            metrics['seed'] = cfg.r_seed
+            metrics['world_model/epoch'] = epoch + 1
+            metrics['world_model/learning_rate'] = scheduler.get_last_lr()[0]
+            final_epoch = run_epoch == cfg.world_model.num_epochs - 1
+            validate = run_epoch % cfg.eval_interval == 0 or (freeze_rollout_mix and final_epoch)
+            save_preview = (model_type.lower() == 'dreamer' and reconstruction_interval > 0
+                            and (run_epoch % reconstruction_interval == 0 or final_epoch))
+            if validate or save_preview:
+                model.eval()
+                with torch.no_grad():
+                    for prefix, loader in validation_loaders.items():
+                        if not validate and (prefix != 'val' or not save_preview):
                             continue
-                        losses = model_wrapper.compute_loss(output, images, rewards, dones, poses, actions, mask)
-                        if not isinstance(losses, dict):
-                            losses = {'total_loss': losses}
-                        weights = model_wrapper.loss_counts if model_type.lower() == 'simple' else int(mask.sum().item())
-                        record_metrics(val_sums, val_counts, losses, weights)
-                    if not validate:
-                        continue
-                    if not is_simple_model and not all(math.isfinite(value) for value in val_sums.values()):
-                        raise FloatingPointError(f"Non-finite Dreamer {prefix} loss at epoch {epoch + 1}")
-                    metrics.update({f'world_model/{prefix}_{name}': value / val_counts[name]
-                                    for name, value in val_sums.items()})
-                    if model_type.lower() == 'simple':
-                        metrics[f'world_model/{prefix}_pose_count'] = val_counts['pose_loss']
-                        metrics[f'world_model/{prefix}_reward_count'] = val_counts['reward_loss']
-        log_metrics(metrics, wandb)
-        print(f'Learning rate after epoch {epoch+1}: {scheduler.get_last_lr()[0]:.6f}')
+                        val_sums, val_counts = {}, {}
+                        for batch in loader:
+                            images, actions, rewards, dones, poses, mask = batch[:6]
+                            if images is not None:
+                                images = model_wrapper.preprocess_dataset_images(images.to(device, non_blocking=True))
+                            actions, rewards, dones, poses, mask = (
+                                tensor.to(device, non_blocking=True)
+                                for tensor in (actions, rewards, dones, poses, mask)
+                            )
+                            poses, actions = model.encode_pose(poses), model.encode_action(actions)
+                            output = model_wrapper.forward_pass(images, poses, actions, mask, batch[6] if len(batch) > 6 else None)
+                            if prefix == 'val' and save_preview:
+                                if model_wrapper.save_reconstructions(images, output['reconstructions'], mask, epoch + 1):
+                                    save_preview = False
+                            if not validate:
+                                if not save_preview:
+                                    break
+                                continue
+                            losses = model_wrapper.compute_loss(output, images, rewards, dones, poses, actions, mask)
+                            if not isinstance(losses, dict):
+                                losses = {'total_loss': losses}
+                            weights = model_wrapper.loss_counts if model_type.lower() == 'simple' else int(mask.sum().item())
+                            record_metrics(val_sums, val_counts, losses, weights)
+                        if not validate:
+                            continue
+                        if not is_simple_model and not all(math.isfinite(value) for value in val_sums.values()):
+                            raise FloatingPointError(f"Non-finite Dreamer {prefix} loss at epoch {epoch + 1}")
+                        metrics.update({f'world_model/{prefix}_{name}': value / val_counts[name]
+                                        for name, value in val_sums.items()})
+                        if model_type.lower() == 'simple':
+                            metrics[f'world_model/{prefix}_pose_count'] = val_counts['pose_loss']
+                            metrics[f'world_model/{prefix}_reward_count'] = val_counts['reward_loss']
+            log_metrics(metrics, wandb)
+            print(f'Learning rate after epoch {epoch+1}: {scheduler.get_last_lr()[0]:.6f}')
 
-        scheduled_eval = run_epoch % cfg.eval_vid_iters == 0 or final_epoch
-        video_milestone = run_epoch in video_milestones
-        if scheduled_eval or video_milestone:
-            save_videos = (
-                video_milestone or final_epoch or video_interval is None
-                or (video_interval > 0 and run_epoch % video_interval == 0)
-            )
-            model.eval()
-            torch.save(model.state_dict(), f'model_epoch_{epoch+1}_batch_{batch_counter}.pth', pickle_module=dill)
-            torch.save(model.state_dict(), 'miniGRP.pth', pickle_module=dill)
-            run_metadata['checkpoints']['world_model'] = checkpoint_id(
-                f'model_epoch_{epoch+1}_batch_{batch_counter}.pth')
-            with open('run_metadata.json', 'w') as handle:
-                json.dump(run_metadata, handle, indent=2)
-            print("[info] Starting evaluation on LIBERO tasks...")
-            collect_rollouts = online_collection and scheduled_eval
-            data = eval_libero(planner, device, cfg, iter_=epoch, log_dir="./",
-                               tokenizer=tokenizer, text_model=text_model,
-                               wandb=wandb, checkpoint_ids=run_metadata['checkpoints'],
-                               collect_observations=include_images and collect_rollouts,
-                               collect_infos=False, save_videos=save_videos)
-            if collect_rollouts:
-                # Add simulator evaluation rollouts to the training buffer.
-                task_suite = benchmark.get_benchmark_dict()[cfg.sim.task_set]()
-                for traj in data['traj']:
-                    dones = np.zeros_like(traj['rewards'])
-                    if traj['success'] and dones.size:
-                        dones[-1] = 1
+            if final_epoch:
+                checkpoint.save()
 
-                    observations = None
-                    if include_images:
-                        # Store in the demo orientation so shared preprocessing restores the simulator view.
-                        observations = np.flip(np.asarray(traj.pop('observations')), axis=-2).copy()
+            scheduled_eval = run_epoch % cfg.eval_vid_iters == 0 or final_epoch
+            video_milestone = run_epoch in video_milestones
+            if scheduled_eval or video_milestone:
+                save_videos = (
+                    video_milestone or final_epoch or video_interval is None
+                    or (video_interval > 0 and run_epoch % video_interval == 0)
+                )
+                model.eval()
+                torch.save(model.state_dict(), f'model_epoch_{epoch+1}_batch_{batch_counter}.pth', pickle_module=dill)
+                torch.save(model.state_dict(), 'miniGRP.pth', pickle_module=dill)
+                run_metadata['checkpoints']['world_model'] = checkpoint_id(
+                    f'model_epoch_{epoch+1}_batch_{batch_counter}.pth')
+                with open('run_metadata.json', 'w') as handle:
+                    json.dump(run_metadata, handle, indent=2)
+                print("[info] Starting evaluation on LIBERO tasks...")
+                collect_rollouts = online_collection and scheduled_eval
+                data = eval_libero(planner, device, cfg, iter_=epoch, log_dir="./",
+                                   tokenizer=tokenizer, text_model=text_model,
+                                   wandb=wandb, checkpoint_ids=run_metadata['checkpoints'],
+                                   collect_observations=include_images and collect_rollouts,
+                                   collect_infos=False, save_videos=save_videos)
+                if collect_rollouts:
+                    # Add simulator evaluation rollouts to the training buffer.
+                    task_suite = benchmark.get_benchmark_dict()[cfg.sim.task_set]()
+                    for traj in data['traj']:
+                        dones = np.zeros_like(traj['rewards'])
+                        if traj['success'] and dones.size:
+                            dones[-1] = 1
 
-                    dataset.add_trajectory(observations, np.array(traj['actions']),
-                                           np.array(traj['rewards']), dones, np.array(traj['poses']),
-                                           text_goal=task_suite.get_task(traj['task_id']).language)
-                print(f"[info] Added evaluation rollouts to buffer. Current buffer size: {len(dataset)}")
-            del data
+                        observations = None
+                        if include_images:
+                            # Store in the demo orientation so shared preprocessing restores the simulator view.
+                            observations = np.flip(np.asarray(traj.pop('observations')), axis=-2).copy()
+
+                        dataset.add_trajectory(observations, np.array(traj['actions']),
+                                               np.array(traj['rewards']), dones, np.array(traj['poses']),
+                                               text_goal=task_suite.get_task(traj['task_id']).language)
+                    print(f"[info] Added evaluation rollouts to buffer. Current buffer size: {len(dataset)}")
+                del data
 
 if __name__ == '__main__':
     my_main()

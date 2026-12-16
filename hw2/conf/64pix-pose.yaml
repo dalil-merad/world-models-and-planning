@@ -25,6 +25,13 @@ world_model:
     enable: false
     path: ''
 
+# Resume world-model training from a completed run. num_epochs is the number of new epochs.
+resume_training:
+  path: '' # Absolute path to training_state.pth
+  continue_learning_schedule: true # false resets the LR schedule and keeps Adam's state
+
+save_on_interrupt: false # Save training_state.pth on Ctrl-C during world-model training.
+
 # Loss coefficients for model training
 loss_coeffs:
   pred_coeff: 1.
