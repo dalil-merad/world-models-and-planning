@@ -1,0 +1,19 @@
+# @package _global_
+defaults:
+  - 03_dreamer_cem
+  - _self_
+
+experiment:
+  name: q4_dreamer_policy
+  description: Train the image policy with a frozen Dreamer checkpoint and evaluate it directly.
+world_model:
+  train_model: false
+  checkpoints:
+    enable: true
+    path: ???
+use_policy:
+  enable: true
+  train_policy: true
+  policy_only: true
+  binary_gripper: true
+  num_epochs: 100

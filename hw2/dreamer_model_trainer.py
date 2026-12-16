@@ -18,6 +18,7 @@ import pyarrow as pa
 from dreamerV3 import DreamerV3
 from simple_world_model import SimpleWorldModel
 from planning import CEMPlanner, PolicyPlanner, RandomPlanner
+from utils.policy_embedding_cache import cache_policy_image_embeddings
 from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv, DenseRewardEnv
 import random
@@ -542,8 +543,17 @@ def my_main(cfg: DictConfig):
     if cfg.use_policy.enable:
         print("[info] Using policy-based planner (CEMPlanner with policy)")
         import torch.nn as nn
-        policy_input_dim = 7
-        policy_output_dim = 14
+        if model_type.lower() == 'dreamer':
+            goal_dim = getattr(model, 'goal_dim', 0)
+            # If WM is Dreamer, the policy will use the Dreamer latent state as input and decode it into a Gaussian distribution to warm start CEM
+            policy_input_dim = model.deter_dim + model.stoch_dim * model.discrete_dim + goal_dim
+        else:
+            # Regular pose-based policy
+            policy_input_dim = 7
+
+        binary_gripper = model_type.lower() == 'dreamer' and getattr(cfg.use_policy, 'binary_gripper', False)
+        # Fixed-variance arm means and a gripper logit, or the original Gaussian outputs.
+        policy_output_dim = cfg.action_dim if binary_gripper else 14
         policy = nn.Sequential(
             nn.Linear(policy_input_dim, 256),
             nn.ReLU(),
@@ -719,10 +729,14 @@ def my_main(cfg: DictConfig):
     best_policy_epoch = None
     best_policy_val_loss = math.inf
     if cfg.use_policy.enable and cfg.use_policy.train_policy:
+        cache_images = getattr(cfg.use_policy, 'cache_image_embeddings', False)
+        if cache_images and model_type.lower() != 'dreamer':
+            raise ValueError('use_policy.cache_image_embeddings requires a Dreamer world model')
+        
         @torch.no_grad()
         def policy_embeddings(images, text_goals):
             images = images.to(device, non_blocking=True)
-            img_embed = model.encode_images(
+            img_embed = images if cache_images else model.encode_images(
                 model_wrapper.preprocess_dataset_images(images))
             goal_embed = None
             if cfg.world_model.use_text_goal:
@@ -731,6 +745,9 @@ def my_main(cfg: DictConfig):
 
         model.eval()
         policy_train_loader, policy_val_loader = train_loader, val_loader
+        if cache_images:
+            policy_train_loader = cache_policy_image_embeddings(train_loader, model_wrapper, device)
+            policy_val_loader = cache_policy_image_embeddings(val_loader, model_wrapper, device)
         for epoch in range(cfg.use_policy.num_epochs):
             planner.policy.train()
             train_loss_sum = 0.0

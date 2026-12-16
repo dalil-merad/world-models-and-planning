@@ -6,6 +6,10 @@ use_random_data: true # If true, the trainer will collect random trajectories an
 use_policy:  # If true, the trainer will train a policy network instead of a world model. The policy will be trained using behavior cloning on the collected trajectories.
   enable: true
   train_policy: true
+  cache_image_embeddings: false # Precompute frozen Dreamer image features on CPU for behavior cloning.
+  binary_gripper: false # Dreamer variant with fixed arm variance and a gripper classifier.
+  arm_std: 1.0 # Fixed standard deviation in normalized arm coordinates.
+  release_weight: 4.0 # Weight for open commands after the first grasp command.
   policy_only: false # Evaluate the policy directly, without CEM or imagined rollouts.
   num_epochs: 2500
   learning_rate: 0.001
