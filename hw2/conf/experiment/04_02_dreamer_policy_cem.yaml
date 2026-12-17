@@ -1,0 +1,17 @@
+# @package _global_
+defaults:
+  - 04_01_dreamer_policy
+  - _self_
+
+experiment:
+  name: q4_dreamer_policy_cem
+  description: Evaluate policy-guided CEM with fixed Dreamer and policy checkpoints.
+use_policy:
+  train_policy: false
+  policy_only: false
+  checkpoints:
+    enable: true
+    path: ???
+planner:
+  num_samples: 50
+  num_elites: 5

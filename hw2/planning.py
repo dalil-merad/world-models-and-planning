@@ -172,7 +172,40 @@ class CEMPlanner(Planner):
             raise ValueError(f"Unknown model_type: {self.model_type}. Choose 'dreamer' or 'simple'.")
         
     def _evaluate_sequences_dreamer(self, initial_state, action_sequences:torch.Tensor, text_goal=None, *, return_trace=False):
-        raise NotImplementedError('Dreamer CEM rollout is not available yet')
+        """
+        Evaluate sequences using DreamerV3 RSSM-based rollout.
+        """
+        # TODO: Part 3.3 - Implement CEM planning with DreamerV3
+        ## Roll out action sequences in the DreamerV3 world model and compute total rewards
+        
+        num_samples, horizon, _ = action_sequences.shape
+        state = {
+            'h': initial_state['h'].expand(num_samples, -1),  # (1, deter_dim) -> (N, deter_dim)
+            'z': initial_state['z'].expand(num_samples, -1),  # (1, z_dim)    -> (N, z_dim)
+        }
+        goal = text_goal.expand(num_samples, -1) if text_goal is not None else None
+
+        rewards = action_sequences.new_zeros(num_samples)
+        weight = action_sequences.new_ones(num_samples)
+        gamma = 1.0
+        trace = []
+
+        for t in range(horizon):
+            state = self.wm.rssm_step(state, action_sequences[:, t], embed=None)
+            features = torch.cat((state['h'], state['z']), dim=-1)
+            goal_features = features if goal is None else torch.cat((features, goal), dim=-1)
+
+            reward = self.wm.decode_reward(self.wm.reward_head(goal_features))  # (N,)
+            cont = self.wm.continue_head(features).squeeze(-1).sigmoid()       # (N,)
+
+            rewards += weight * reward
+            weight = weight * gamma * cont
+            if return_trace:
+                trace.append(torch.stack((reward, cont, rewards), dim=-1))
+        
+        if return_trace:
+            return torch.stack(trace, dim=1)  # (candidate, step, [reward, continue, cumulative score])
+        return rewards
     
     def _evaluate_sequences_simple(self, initial_state, action_sequences):
         """
@@ -200,7 +233,26 @@ class CEMPlanner(Planner):
 
     @torch.no_grad()
     def _observe_dreamer(self, observations, prev_actions, text_goal):
-        raise NotImplementedError('Dreamer CEM rollout is not available yet')
+        frame = observations[:, 0].movedim(-1, 1)  # (B, C, H, W)
+        img_embed:torch.Tensor  = self.wm.encode_images(frame)
+        # If we are beginning a new (batch) episode(s) get initial state else continue on what we had
+        if self.rssm_state is None:
+            state = self.wm.get_initial_state(frame.shape[0], frame.device)
+            prev_action = img_embed.new_zeros(frame.shape[0], self.action_dim)
+        else:
+            state = self.rssm_state
+            prev_action = prev_actions[:, 0]  # (B, 1, A) -> (B, A), already encoded
+        # update the RSSM state with current observation and prev action
+        self.rssm_state = self.wm.rssm_step(state, prev_action, img_embed)
+        init_state = {key: self.rssm_state[key] for key in ('h', 'z')}
+        if text_goal is not None and self.cfg.world_model.use_text_goal:
+            with torch.no_grad():
+                if not torch.is_tensor(text_goal):
+                    text_goal = self.wm.encode_text_goal(text_goal, self.wm.tokenizer, self.wm.text_model)
+                text_goal = self.wm.goal_proj(text_goal)
+        else:
+            text_goal = None
+        return init_state, text_goal
 
     def forward(self, observations=None, prev_actions=None, prev_state=None,
                 mask_=True, pose=None, last_action=None,
@@ -264,7 +316,10 @@ class CEMPlanner(Planner):
         return out
     
     def _forward_dreamer(self, observations, prev_actions, prev_state, return_full_sequence):
-        raise NotImplementedError('Dreamer CEM rollout is not available yet')
+        """Forward pass for DreamerV3 model."""
+        # TODO: Part 4.2 - Implement DreamerV3 forward pass for policy
+        ## Encode observations, roll through RSSM, and plan with policy from current state
+        pass
 
  
     # # [Imagine method remains mostly the same, ensuring valid input shapes for heads]
