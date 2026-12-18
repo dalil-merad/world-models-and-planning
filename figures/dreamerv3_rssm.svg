@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="615" viewBox="0 0 1000 615">
+<title>DreamerV3 world model with language-conditioned reward and continuation</title>
+<desc>One RSSM architecture with solid observation arrows and dashed imagination arrows. The posterior uses current images; the prior supplies imagined states. T5 goal embeddings condition the reward and continuation heads.</desc>
+<defs>
+  <marker id="obs" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#334155"/></marker>
+  <marker id="img" viewBox="0 0 8 8" markerWidth="6" markerHeight="6" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#2773ba"/></marker>
+  <style>
+    text{font-family:Arial,Helvetica,sans-serif;fill:#172033;text-anchor:middle}
+    .title{font-weight:700;font-size:22px}
+    .label{font-weight:600;font-size:15px}
+    .small{font-size:12px;fill:#475569}
+    .math{font-size:17px;font-weight:600}
+    .neutral{fill:#f3f5f8;stroke:#a0acbc;stroke-width:1.3}
+    .state{fill:#eaf1fd;stroke:#4778bf;stroke-width:1.5}
+    .posterior{fill:#e9f6ed;stroke:#29935a;stroke-width:1.5}
+    .prior{fill:#fff2df;stroke:#c78125;stroke-width:1.5}
+    .language{fill:#f2eafa;stroke:#8f66b8;stroke-width:1.5}
+    .solid{stroke:#334155;stroke-width:1.7;fill:none;marker-end:url(#obs);stroke-linejoin:round}
+    .dash{stroke:#2773ba;stroke-width:1.7;stroke-dasharray:6 4;fill:none;marker-end:url(#img);stroke-linejoin:round}
+  </style>
+</defs>
+<rect width="1000" height="615" fill="#fff"/>
+<text x="500" y="29" class="title">DreamerV3 world model</text>
+<path d="M285 46 H321" class="solid"/><text x="380" y="50" class="small">Observation</text>
+<path d="M448 46 H484" class="dash"/><text x="545" y="50" class="small">Imagination</text>
+<path d="M612 43 H648" class="solid"/><path d="M612 49 H648" class="dash"/><text x="709" y="50" class="small">Both modes</text>
+
+<!-- Recurrent transition and observation encoder -->
+<rect x="303" y="66" width="224" height="34" rx="6" class="neutral"/>
+<text x="415" y="80" class="small">Previous state and action</text>
+<text x="415" y="94" class="label">[hₜ₋₁, zₜ₋₁, aₜ₋₁]</text>
+<path d="M411 100 V112" class="solid"/><path d="M419 100 V112" class="dash"/>
+<rect x="350" y="113" width="130" height="33" rx="6" class="state"/><text x="415" y="134" class="label">GRU</text>
+<path d="M411 146 V158" class="solid"/><path d="M419 146 V158" class="dash"/>
+<rect x="375" y="159" width="80" height="32" rx="5" class="state"/><text x="415" y="180" class="math">hₜ</text>
+
+<rect x="48" y="106" width="182" height="33" rx="5" class="neutral"/><text x="139" y="127" class="label">Observation xₜ</text>
+<path d="M139 139 V158" class="solid"/>
+<rect x="48" y="159" width="182" height="32" rx="5" class="neutral"/><text x="139" y="180" class="label">Image encoder</text>
+<path d="M139 191 V232" class="solid"/>
+<path d="M392 191 V215 H185 V232" class="solid"/>
+<path d="M433 191 V211 H671 V232" class="solid"/>
+<path d="M441 191 V219 H679 V232" class="dash"/>
+
+<!-- RSSM distribution heads -->
+<rect x="48" y="233" width="182" height="35" rx="6" class="posterior"/><text x="139" y="255" class="label">Posterior model</text>
+<rect x="584" y="233" width="182" height="35" rx="6" class="prior"/><text x="675" y="255" class="label">Prior (dynamics)</text>
+<path d="M139 268 V285" class="solid"/>
+<path d="M671 268 V285" class="solid"/><path d="M679 268 V285" class="dash"/>
+<rect x="48" y="286" width="182" height="32" rx="5" class="posterior"/>
+<text x="139" y="307" class="label">q(zₜ | hₜ, xₜ)</text>
+<rect x="584" y="286" width="182" height="32" rx="5" class="prior"/>
+<text x="675" y="307" class="label">p(zₜ | hₜ)</text>
+
+<!-- KL during observation -->
+<path d="M230 302 H356" class="solid"/>
+<path d="M584 302 H474" class="solid"/>
+<rect x="357" y="286" width="116" height="32" rx="5" class="neutral"/><text x="415" y="307" class="label">KL losses</text>
+
+<!-- Stochastic state comes from posterior or prior -->
+<path d="M139 318 V360 H371" class="solid"/>
+<path d="M675 318 V360 H459" class="dash"/>
+<text x="255" y="351" class="small">Sample posterior</text>
+<text x="569" y="351" class="small">Sample prior</text>
+<rect x="372" y="344" width="86" height="33" rx="5" class="posterior"/><text x="415" y="366" class="math">zₜ</text>
+<path d="M411 377 V400" class="solid"/><path d="M419 377 V400" class="dash"/>
+
+<!-- Deterministic state bypass -->
+<path d="M455 171 H791 V413 H536" class="solid"/>
+<path d="M455 179 H783 V421 H536" class="dash"/>
+
+<!-- Language branch -->
+<rect x="814" y="280" width="167" height="35" rx="6" class="language"/>
+<text x="897.5" y="302" class="label">Text goal</text>
+<path d="M893.5 315 V328" class="solid"/><path d="M901.5 315 V328" class="dash"/>
+<rect x="814" y="329" width="167" height="35" rx="6" class="language"/>
+<text x="897.5" y="351" class="label">T5 encoder</text>
+<path d="M893.5 364 V400" class="solid"/><path d="M901.5 364 V400" class="dash"/>
+<rect x="814" y="401" width="167" height="35" rx="6" class="language"/>
+<text x="897.5" y="416" class="small">Text goal embedding</text><text x="897.5" y="430" class="label">g</text>
+
+<!-- Combined state + heads -->
+<rect x="295" y="401" width="240" height="35" rx="6" class="state"/>
+<text x="415" y="415" class="small">Latent state</text><text x="415" y="430" class="label">sₜ = [hₜ, zₜ]</text>
+<path d="M347 436 V481 H178 V532" class="solid"/>
+<path d="M477 436 V471 H539" class="solid"/>
+<path d="M485 436 V479 H539" class="dash"/>
+<path d="M893.5 436 V471 H811" class="solid"/>
+<path d="M901.5 436 V479 H811" class="dash"/>
+<rect x="540" y="456" width="270" height="36" rx="6" class="language"/>
+<text x="675" y="478" class="label">Condition on latent state and goal</text>
+<path d="M657 492 V508 H550 V532" class="solid"/>
+<path d="M665 492 V516 H558 V532" class="dash"/>
+<path d="M685 492 V508 H813 V532" class="solid"/>
+<path d="M693 492 V516 H821 V532" class="dash"/>
+<rect x="78" y="533" width="200" height="36" rx="6" class="neutral"/>
+<text x="178" y="556" class="label">Image decoder</text>
+<rect x="454" y="533" width="200" height="36" rx="6" class="neutral"/>
+<text x="554" y="556" class="label">Reward head</text>
+<rect x="717" y="533" width="200" height="36" rx="6" class="neutral"/>
+<text x="817" y="556" class="label">Continuation head</text>
+<path d="M178 569 V581" class="solid"/>
+<path d="M550 569 V581" class="solid"/><path d="M558 569 V581" class="dash"/>
+<path d="M813 569 V581" class="solid"/><path d="M821 569 V581" class="dash"/>
+<text x="178" y="599" class="small">Reconstructed observation x̂ₜ</text>
+<text x="554" y="599" class="small">Predicted reward r̂ₜ</text>
+<text x="817" y="599" class="small">Continuation probability ĉₜ</text>
+</svg>
