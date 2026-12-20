@@ -1,0 +1,41 @@
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+.ipynb_checkpoints/
+.vscode/
+.DS_Store
+
+# Local credentials and sync artifacts
+.env
+.env.*
+!.env.example
+.netrc
+*sync-conflict*
+/robot_learning_2026.txt
+
+# Experiment outputs and data
+wandb/
+.hydra/
+outputs/
+multirun/
+launch_logs/
+matched_libero_results/
+checkpoints/
+/data/
+/datasets/
+*.prof
+*.log
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.h5
+*.hdf
+*.hdf5
+*.parquet
+*.arrow
+*.mp4

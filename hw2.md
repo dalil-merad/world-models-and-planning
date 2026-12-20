@@ -65,7 +65,7 @@ Random sampling in CEM can be inefficient. We can improve it by using a learned 
 
 ### Part 1.1: Understanding the SimpleWorldModel
 
-First, examine [simple_world_model.py](simple_world_model.py). The `SimpleWorldModel` class:
+First, examine [simple_world_model.py](hw2/simple_world_model.py). The `SimpleWorldModel` class:
 - Takes normalized pose (7-D) + normalized action (7-D) as input
 - Uses a simple MLP to predict the next normalized pose and reward
 
@@ -76,13 +76,13 @@ First, examine [simple_world_model.py](simple_world_model.py). The `SimpleWorldM
 
 ### Part 1.2: Training the Simple World Model
 
-**What to implement**: Complete the training loop in [dreamer_model_trainer.py](dreamer_model_trainer.py)
+**What to implement**: Complete the training loop in [dreamer_model_trainer.py](hw2/dreamer_model_trainer.py)
 
 You need to implement the `compute_loss` method in the `ModelTrainingWrapper` class for the `'simple'` model type. Define and justify the loss terms you choose (pose, reward, and any regularization). You should be able to explain why your implementation is numerically stable.
 
 ### Part 1.3: Implementing CEM Planning
 
-**What to implement**: Complete the CEM planner in [planning.py](planning.py)
+**What to implement**: Complete the CEM planner in [planning.py](hw2/planning.py)
 
 The `CEMPlanner` class implements the Cross-Entropy Method. You need to:
 - Decide how to initialize the action distribution and justify it
@@ -135,7 +135,7 @@ python dreamer_model_trainer.py \
 
 ### Part 2.1: Understanding Policy Initialization
 
-The `PolicyPlanner` class (see [planning.py](planning.py)) uses a trained policy model to:
+The `PolicyPlanner` class (see [planning.py](hw2/planning.py)) uses a trained policy model to:
 1. Predict an action sequence given the current state
 2. Use this as the initial mean for CEM
 3. CEM then refines this initialization
@@ -147,7 +147,7 @@ This is more efficient than random initialization because:
 
 ### Part 2.2: Implementing Policy Training
 
-**What to implement**: Complete the policy training in [planning.py](planning.py)
+**What to implement**: Complete the policy training in [planning.py](hw2/planning.py)
 
 The `PolicyPlanner` has an `update` method that trains the policy using data collected from the environment. You need to:
 - Decide how you batch and normalize the data (justify your choices)
@@ -206,7 +206,7 @@ python dreamer_model_trainer.py \
 
 ### Part 3.1: Understanding DreamerV3
 
-DreamerV3 (see [dreamerV3.py](dreamerV3.py)) is a state-of-the-art world model with:
+DreamerV3 (see [dreamerV3.py](hw2/dreamerV3.py)) is a state-of-the-art world model with:
 
 **Architecture**:
 1. **Encoder**: CNN that maps images to embedding vectors
@@ -240,7 +240,7 @@ You must identify which losses are needed (reconstruction, reward, continue, and
 
 ### Part 3.3: CEM Planning with DreamerV3
 
-**What to implement**: Complete the `_evaluate_sequences_dreamer` method in [planning.py](planning.py)
+**What to implement**: Complete the `_evaluate_sequences_dreamer` method in [planning.py](hw2/planning.py)
 
 You should be able to explain how imagined rollouts are generated and how rewards are accumulated. Include a brief discussion of any numerical or stability issues you encountered.
 
